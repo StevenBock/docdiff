@@ -258,35 +258,90 @@ func TestLint_SummaryCollapsesAdvisoriesButListsProblems(t *testing.T) {
 	}
 }
 
-func TestOversizedDocFindings(t *testing.T) {
+// The check is a ratio, not a size, and the fixture is built to show why: the
+// biggest doc here is the one in proportion, and a much smaller one is not.
+func TestDocHeavyFindings(t *testing.T) {
+	const kb = 1024
 	res := &scanner.Result{FilesByDoc: map[string][]string{
-		"docs/BIG.md":     {"src/a.go", "src/b.go"},
-		"docs/SMALL.md":   {"src/c.go"},
-		"docs/EXACT.md":   {"src/d.go"},
-		"docs/MISSING.md": {"src/e.go"},
+		"docs/BIG-BUT-THIN.md": {"src/a.go", "src/b.go"},
+		"docs/HEAVY.md":        {"src/c.go"},
+		"docs/AT-LIMIT.md":     {"src/d.go"},
+		"docs/TINY.md":         {"src/e.go"},
+		"docs/NO-SOURCE.md":    {"src/f.swift"},
+		"docs/MISSING.md":      {"src/g.go"},
 	}}
-	sizes := map[string]int64{"docs/BIG.md": 200 * 1024, "docs/SMALL.md": 4096, "docs/EXACT.md": 100 * 1024}
-	sizeOf := func(doc string) (int64, bool) {
-		size, ok := sizes[doc]
+	docSizes := map[string]int64{
+		"docs/BIG-BUT-THIN.md": 150 * kb,
+		"docs/HEAVY.md":        60 * kb,
+		"docs/AT-LIMIT.md":     50 * kb,
+		"docs/TINY.md":         8 * kb,
+		"docs/NO-SOURCE.md":    90 * kb,
+	}
+	srcSizes := map[string]int64{
+		"src/a.go": 2000 * kb, "src/b.go": 2000 * kb, // 150 / 4000 = 3.75%
+		"src/c.go": 300 * kb, // 60 / 300 = 20%
+		"src/d.go": 500 * kb, // 50 / 500 = 10%, exactly the limit
+		"src/e.go": 10 * kb,  // 8 / 10 = 80%, but under the size floor
+	}
+	docSize := func(doc string) (int64, bool) {
+		size, ok := docSizes[doc]
 		return size, ok
 	}
+	sourceBytes := func(_, file string) int64 { return srcSizes[file] }
 
-	findings := oversizedDocFindings(res, 100, sizeOf)
+	findings := docHeavyFindings(res, 10, 32, docSize, sourceBytes)
 	if len(findings) != 1 {
-		t.Fatalf("want exactly one finding (over budget only; at-budget and unreadable docs are not reported), got %+v", findings)
+		t.Fatalf("want exactly one finding, got %+v", findings)
 	}
 	f := findings[0]
-	if f.Rule != "oversized-doc" || f.Doc != "docs/BIG.md" || !f.Advisory {
-		t.Errorf("finding = %+v, want an advisory oversized-doc for docs/BIG.md", f)
+	if f.Rule != "doc-heavy" || f.Doc != "docs/HEAVY.md" || !f.Advisory {
+		t.Errorf("finding = %+v, want an advisory doc-heavy for docs/HEAVY.md", f)
 	}
-	if !strings.Contains(f.Message, "200 KB") || !strings.Contains(f.Message, "100 KB budget") {
-		t.Errorf("message should state the size and the budget, got: %s", f.Message)
+	for _, want := range []string{"60 KB", "300 KB of linked source", "20.0%", "10% ratio"} {
+		if !strings.Contains(f.Message, want) {
+			t.Errorf("message should contain %q, got: %s", want, f.Message)
+		}
 	}
 }
 
-// The budget is off unless a repo sets it, and when set it must never change
-// the exit code: a size is a prompt to look, not a defect.
-func TestLint_DocSizeBudgetIsOptInAndAdvisory(t *testing.T) {
+// A scoped link owns a few lines of a central file. Counting the whole file
+// for every doc that scopes into it would make each of them look thin.
+func TestLinkedSourceBytes_ScopedLinksCountOnlyTheirRegion(t *testing.T) {
+	dir := setupTestProject(t)
+	regionA := "// @doc docs/API.md #a\nfunc A() {}\n\n"
+	regionB := "// @doc docs/GUIDE.md #b\nfunc B() { /* a much longer body than A has */ }\n"
+	central := "package main\n\n" + regionA + regionB + "// @doc -\nfunc Unowned() {}\n"
+	os.WriteFile(filepath.Join(dir, "src", "central.go"), []byte(central), 0644)
+	commitAll(t, dir, "Add a central file with two scoped regions")
+
+	initTestEnv(t, dir)
+	res, err := scanner.New(cfg, registry).Scan(dir)
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	bytesOf := linkedSourceBytes(res)
+
+	if got, want := bytesOf("docs/API.md", "src/central.go"), int64(len(regionA)); got != want {
+		t.Errorf("API.md owns %d bytes of central.go, want %d (region #a only)", got, want)
+	}
+	if got, want := bytesOf("docs/GUIDE.md", "src/central.go"), int64(len(regionB)); got != want {
+		t.Errorf("GUIDE.md owns %d bytes of central.go, want %d (region #b only)", got, want)
+	}
+	handler, err := os.ReadFile(filepath.Join(dir, "src", "handler.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := bytesOf("docs/API.md", "src/handler.go"); got != int64(len(handler)) {
+		t.Errorf("a whole-file link counts the whole file: got %d, want %d", got, len(handler))
+	}
+	if got := bytesOf("docs/API.md", "src/gone.go"); got != 0 {
+		t.Errorf("an unreadable file counts as zero, got %d", got)
+	}
+}
+
+// The ratio is off unless a repo sets it, and when set it must never change
+// the exit code: it is a prompt to look, not a defect.
+func TestLint_DocSourceRatioIsOptInAndAdvisory(t *testing.T) {
 	dir := setupTestProject(t)
 	os.WriteFile(filepath.Join(dir, "docs", "API.md"),
 		[]byte("# API\n\nSee src/handler.go.\n\n"+strings.Repeat("padding line\n", 400)), 0644)
@@ -300,17 +355,25 @@ func TestLint_DocSizeBudgetIsOptInAndAdvisory(t *testing.T) {
 	if err := lintCmd.RunE(lintCmd, nil); err != nil {
 		t.Fatalf("precondition: fixture should lint clean, got %v:\n%s", err, stdout.String())
 	}
-	if strings.Contains(stdout.String(), "oversized-doc") {
-		t.Fatalf("no budget configured, so no size finding, got:\n%s", stdout.String())
+	if strings.Contains(stdout.String(), "doc-heavy") {
+		t.Fatalf("no ratio configured, so no finding, got:\n%s", stdout.String())
 	}
 
-	cfg.Lint.DocSizeBudgetKB = 2
+	// ~5 KB of doc over a few dozen bytes of source, but under the default floor.
+	cfg.Lint.DocSourceRatioPct = 10
+	stdout.Reset()
+	lintCmd.RunE(lintCmd, nil)
+	if strings.Contains(stdout.String(), "doc-heavy") {
+		t.Fatalf("a doc under the size floor is exempt, got:\n%s", stdout.String())
+	}
+
+	cfg.Lint.DocSourceRatioMinKB = 2
 	stdout.Reset()
 	if err := lintCmd.RunE(lintCmd, nil); err != nil {
-		t.Errorf("an oversized doc is advisory and must not fail lint, got %v", err)
+		t.Errorf("a heavy doc is advisory and must not fail lint, got %v", err)
 	}
-	if !strings.Contains(stdout.String(), "[oversized-doc] docs/API.md") {
-		t.Errorf("expected an oversized-doc advisory for docs/API.md, got:\n%s", stdout.String())
+	if !strings.Contains(stdout.String(), "[doc-heavy] docs/API.md") {
+		t.Errorf("expected a doc-heavy advisory for docs/API.md, got:\n%s", stdout.String())
 	}
 }
 

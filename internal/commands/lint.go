@@ -63,10 +63,13 @@ Advisory (never affects the exit code):
                    is not reported at all: it owns the whole file either way
   dir-only         the doc names the file's directory but not the file
   basename-only    the doc names the bare filename but not its path
-  oversized-doc    a linked doc is larger than lint.doc_size_budget_kb (off
-                   unless set). Staleness rewards adding text to a doc and
-                   nothing rewards removing it, so a doc that is read before
-                   every task only ever costs more to read
+  doc-heavy        a doc is larger than lint.doc_source_ratio_pct percent of the
+                   source linked to it (off unless set; docs under
+                   lint.doc_source_ratio_min_kb, default 32, are exempt).
+                   Staleness rewards adding text to a doc and nothing rewards
+                   removing it. Measured as a ratio because size alone says
+                   nothing: a big doc over a big subsystem is in proportion.
+                   Scoped links count only the lines they own
 
 --summary prints advisory findings as one count per rule instead of one line
 each. Problems are always listed in full. Use it where lint runs on every
@@ -98,14 +101,15 @@ func runLint(cmd *cobra.Command, args []string) error {
 	}
 
 	findings := lintFindings(scanResult, cfg.AnnotationTag, cfg.LintFanOutThreshold(), fileBoundaryAbove(scanResult))
-	if budget := cfg.LintDocSizeBudgetKB(); budget > 0 {
-		findings = append(findings, oversizedDocFindings(scanResult, budget, func(doc string) (int64, bool) {
+	if maxPct := cfg.LintDocSourceRatioPct(); maxPct > 0 {
+		docSize := func(doc string) (int64, bool) {
 			info, err := os.Stat(filepath.Join(rootDir, doc))
 			if err != nil {
 				return 0, false
 			}
 			return info.Size(), true
-		})...)
+		}
+		findings = append(findings, docHeavyFindings(scanResult, maxPct, cfg.LintDocSourceRatioMinKB(), docSize, linkedSourceBytes(scanResult))...)
 		sortFindings(findings)
 	}
 
@@ -138,25 +142,98 @@ func runLint(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// oversizedDocFindings reports linked docs larger than budgetKB. Advisory: a
-// size is a prompt to split or prune, and which of those is right is a
-// judgment about the doc, not something a byte count can decide.
-func oversizedDocFindings(res *scanner.Result, budgetKB int, sizeOf func(doc string) (int64, bool)) []lintFinding {
+// docHeavyFindings reports docs that are large relative to the source linked to
+// them. The measure is a ratio because size alone says nothing: a 150 KB doc
+// over 4 MB of code is thinner than a 50 KB doc over 250 KB. An absolute budget
+// was tried first and flagged five docs, four of which were in proportion —
+// they were big because their subsystems were.
+//
+// Advisory: a ratio is a prompt to look, and whether to prune, split, or leave
+// the doc alone is a judgment about what it says.
+func docHeavyFindings(res *scanner.Result, maxPct, minKB int, docSize func(doc string) (int64, bool), sourceBytes func(doc, file string) int64) []lintFinding {
 	var out []lintFinding
 	for doc, files := range res.FilesByDoc {
-		size, ok := sizeOf(doc)
-		if !ok || size <= int64(budgetKB)*1024 {
+		size, ok := docSize(doc)
+		if !ok || size < int64(minKB)*1024 {
+			continue
+		}
+		var source int64
+		for _, f := range files {
+			source += sourceBytes(doc, f)
+		}
+		// No measurable source is not a ratio of infinity: the doc's code may be
+		// in a language the scanner does not read. Say nothing rather than guess.
+		if source == 0 || size*100 <= source*int64(maxPct) {
 			continue
 		}
 		out = append(out, lintFinding{
-			Rule:     "oversized-doc",
+			Rule:     "doc-heavy",
 			Doc:      doc,
 			Advisory: true,
-			Message: fmt.Sprintf("%s is %d KB, over the %d KB budget (%d linked files) — everyone told to read it first pays for all of it. Split it by concern, or cut what the code and tests already say",
-				doc, size/1024, budgetKB, len(files)),
+			Message: fmt.Sprintf("%s is %d KB against %d KB of linked source (%.1f%%, over the %d%% ratio; %d linked files) — it has grown faster than the code it describes. Cut what the code and tests already say, or split it if it now covers several concerns",
+				doc, size/1024, source/1024, float64(size)*100/float64(source), maxPct, len(files)),
 		})
 	}
 	return out
+}
+
+// linkedSourceBytes returns how many bytes of file are linked to doc: the whole
+// file for a whole-file link, only the owned regions for scoped links. Counting
+// a central file whole for every doc that scopes a few lines of it would make
+// each of those docs look thin. Each file is read at most once; a file that
+// cannot be read counts as zero.
+func linkedSourceBytes(res *scanner.Result) func(doc, file string) int64 {
+	lineEnds := make(map[string][]int64) // file -> byte offset just past each line
+	load := func(file string) []int64 {
+		if ends, ok := lineEnds[file]; ok {
+			return ends
+		}
+		var ends []int64
+		if content, err := os.ReadFile(filepath.Join(rootDir, file)); err == nil {
+			for i, b := range content {
+				if b == '\n' {
+					ends = append(ends, int64(i+1))
+				}
+			}
+			if n := int64(len(content)); len(ends) == 0 || ends[len(ends)-1] != n {
+				ends = append(ends, n)
+			}
+		}
+		lineEnds[file] = ends
+		return ends
+	}
+
+	return func(doc, file string) int64 {
+		ends := load(file)
+		if len(ends) == 0 {
+			return 0
+		}
+		total := ends[len(ends)-1]
+		ann := res.Annotations[file]
+		if ann == nil {
+			return total
+		}
+		var owned int64
+		for _, d := range ann.Details {
+			if d.Path != doc {
+				continue
+			}
+			if d.Scope == "" {
+				return total
+			}
+			start, end := ownedRegion(ann.Details, d.Line)
+			end = min(end, len(ends))
+			if start < 1 || start > end {
+				continue
+			}
+			var from int64
+			if start > 1 {
+				from = ends[start-2]
+			}
+			owned += ends[end-1] - from
+		}
+		return owned
+	}
 }
 
 func writeLintHuman(out io.Writer, findings []lintFinding, problems int, summary bool) {
@@ -189,7 +266,7 @@ func writeLintHuman(out io.Writer, findings []lintFinding, problems int, summary
 	}
 }
 
-// advisoryCounts renders "6 oversized-doc, 750 dir-only", rule names sorted so
+// advisoryCounts renders "220 basename-only, 750 dir-only", rule names sorted so
 // the line is stable between runs and diffable in a log.
 func advisoryCounts(findings []lintFinding) string {
 	counts := map[string]int{}

@@ -71,10 +71,14 @@ type LintConfig struct {
 	// FanOutThreshold is the number of distinct whole-file doc links on one
 	// source file at which `lint` flags a fan-out smell. Defaults to 3.
 	FanOutThreshold int `yaml:"fan_out_threshold" json:"fan_out_threshold"`
-	// DocSizeBudgetKB is the size at which `lint` reports a linked doc as
-	// oversized (advisory). Zero, the default, turns the check off: a budget
-	// is a project's own judgment and no number is right for every repo.
-	DocSizeBudgetKB int `yaml:"doc_size_budget_kb" json:"doc_size_budget_kb"`
+	// DocSourceRatioPct is the doc size, as a percentage of the source linked
+	// to it, above which `lint` reports the doc as `doc-heavy` (advisory).
+	// Zero, the default, turns the check off: the right ratio is a project's
+	// own judgment and no number fits every repo.
+	DocSourceRatioPct int `yaml:"doc_source_ratio_pct" json:"doc_source_ratio_pct"`
+	// DocSourceRatioMinKB exempts docs smaller than this from the ratio check.
+	// Defaults to 32.
+	DocSourceRatioMinKB int `yaml:"doc_source_ratio_min_kb" json:"doc_source_ratio_min_kb"`
 }
 
 func (c *Config) LintFanOutThreshold() int {
@@ -84,12 +88,21 @@ func (c *Config) LintFanOutThreshold() int {
 	return 3
 }
 
-// LintDocSizeBudgetKB returns the oversized-doc budget, or 0 when unset.
-func (c *Config) LintDocSizeBudgetKB() int {
-	if c.Lint.DocSizeBudgetKB > 0 {
-		return c.Lint.DocSizeBudgetKB
+// LintDocSourceRatioPct returns the doc-heavy threshold, or 0 when unset.
+func (c *Config) LintDocSourceRatioPct() int {
+	if c.Lint.DocSourceRatioPct > 0 {
+		return c.Lint.DocSourceRatioPct
 	}
 	return 0
+}
+
+// LintDocSourceRatioMinKB is the doc size below which the ratio is not
+// checked. A short doc over a small module has a high ratio and nothing to cut.
+func (c *Config) LintDocSourceRatioMinKB() int {
+	if c.Lint.DocSourceRatioMinKB > 0 {
+		return c.Lint.DocSourceRatioMinKB
+	}
+	return 32
 }
 
 // GitignoreRespected reports whether gitignored files should be skipped during

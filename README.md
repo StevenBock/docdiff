@@ -273,11 +273,17 @@ problem in full. Use it wherever lint runs on every change: otherwise a repo
 with hundreds of advisory back-link findings prints all of them on every
 passing run.
 
-With `lint.doc_size_budget_kb` set, lint also reports **`oversized-doc`**
-(advisory) for each linked doc larger than the budget. Staleness rewards adding
-text to a doc and nothing rewards removing it, so a doc that agents are told to
-read before every task only ever costs more to read. The budget is off by
-default.
+With `lint.doc_source_ratio_pct` set, lint also reports **`doc-heavy`**
+(advisory) for each doc larger than that percentage of the source linked to it.
+Staleness rewards adding text to a doc and nothing rewards removing it, so a doc
+that agents are told to read before every task only ever costs more to read.
+
+It is a ratio, not a size limit, because size alone says nothing: a 150 KB doc
+over 4 MB of code is thinner than a 50 KB doc over 250 KB. A scoped link counts
+only the lines it owns. Docs under `lint.doc_source_ratio_min_kb` (default 32)
+are exempt, and so is a doc with no measurable source. Source in a language
+docdiff does not scan is not counted, so a doc over mostly-unscanned code reads
+heavier than it is. The check is off by default.
 
 `--json` carries a `revision` field: the commit this binary was built from, read
 from Go's VCS build stamps (suffixed `+dirty` when built over uncommitted
@@ -349,8 +355,10 @@ ci:
 
 lint:
   fan_out_threshold: 3
-  # Report linked docs larger than this as `oversized-doc` (advisory). Off unless set.
-  # doc_size_budget_kb: 100
+  # Report a doc larger than this percentage of its linked source as
+  # `doc-heavy` (advisory). Off unless set. Docs under the minimum are exempt.
+  # doc_source_ratio_pct: 12
+  # doc_source_ratio_min_kb: 32
 
 # Pin check's default scope for this repo ("staged" or "working-tree").
 # check also prints an info note when the other scope has changes it
