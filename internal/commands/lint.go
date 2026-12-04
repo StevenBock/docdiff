@@ -20,7 +20,10 @@ import (
 
 var ErrLintProblems = fmt.Errorf("annotation lint found problems")
 
-var lintJSON bool
+var (
+	lintJSON    bool
+	lintSummary bool
+)
 
 var lintCmd = &cobra.Command{
 	Use:   "lint",
@@ -59,12 +62,22 @@ Advisory (never affects the exit code):
                    than being silenced. A file whose ONLY annotation is scoped
                    is not reported at all: it owns the whole file either way
   dir-only         the doc names the file's directory but not the file
-  basename-only    the doc names the bare filename but not its path`,
+  basename-only    the doc names the bare filename but not its path
+  oversized-doc    a linked doc is larger than lint.doc_size_budget_kb (off
+                   unless set). Staleness rewards adding text to a doc and
+                   nothing rewards removing it, so a doc that is read before
+                   every task only ever costs more to read
+
+--summary prints advisory findings as one count per rule instead of one line
+each. Problems are always listed in full. Use it where lint runs on every
+change: a repo with hundreds of advisory back-link findings otherwise prints
+all of them on every passing run, and the one line that matters is lost in them.`,
 	RunE: runLint,
 }
 
 func init() {
 	lintCmd.Flags().BoolVar(&lintJSON, "json", false, "output as JSON")
+	lintCmd.Flags().BoolVar(&lintSummary, "summary", false, "print advisory findings as per-rule counts (problems are still listed in full)")
 	rootCmd.AddCommand(lintCmd)
 }
 
@@ -85,6 +98,16 @@ func runLint(cmd *cobra.Command, args []string) error {
 	}
 
 	findings := lintFindings(scanResult, cfg.AnnotationTag, cfg.LintFanOutThreshold(), fileBoundaryAbove(scanResult))
+	if budget := cfg.LintDocSizeBudgetKB(); budget > 0 {
+		findings = append(findings, oversizedDocFindings(scanResult, budget, func(doc string) (int64, bool) {
+			info, err := os.Stat(filepath.Join(rootDir, doc))
+			if err != nil {
+				return 0, false
+			}
+			return info.Size(), true
+		})...)
+		sortFindings(findings)
+	}
 
 	out := cmd.OutOrStdout()
 	problems := 0
@@ -106,7 +129,7 @@ func runLint(cmd *cobra.Command, args []string) error {
 		data, _ := json.MarshalIndent(payload, "", "  ")
 		fmt.Fprintln(out, string(data))
 	} else {
-		writeLintHuman(out, findings, problems)
+		writeLintHuman(out, findings, problems, lintSummary)
 	}
 
 	if problems > 0 {
@@ -115,7 +138,28 @@ func runLint(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func writeLintHuman(out io.Writer, findings []lintFinding, problems int) {
+// oversizedDocFindings reports linked docs larger than budgetKB. Advisory: a
+// size is a prompt to split or prune, and which of those is right is a
+// judgment about the doc, not something a byte count can decide.
+func oversizedDocFindings(res *scanner.Result, budgetKB int, sizeOf func(doc string) (int64, bool)) []lintFinding {
+	var out []lintFinding
+	for doc, files := range res.FilesByDoc {
+		size, ok := sizeOf(doc)
+		if !ok || size <= int64(budgetKB)*1024 {
+			continue
+		}
+		out = append(out, lintFinding{
+			Rule:     "oversized-doc",
+			Doc:      doc,
+			Advisory: true,
+			Message: fmt.Sprintf("%s is %d KB, over the %d KB budget (%d linked files) — everyone told to read it first pays for all of it. Split it by concern, or cut what the code and tests already say",
+				doc, size/1024, budgetKB, len(files)),
+		})
+	}
+	return out
+}
+
+func writeLintHuman(out io.Writer, findings []lintFinding, problems int, summary bool) {
 	if len(findings) == 0 {
 		fmt.Fprintln(out, "No lint findings.")
 		return
@@ -132,6 +176,10 @@ func writeLintHuman(out io.Writer, findings []lintFinding, problems int) {
 		if problems > 0 {
 			fmt.Fprintln(out)
 		}
+		if summary {
+			fmt.Fprintf(out, "Advisory (%d): %s — run 'docdiff lint' to list them\n", advisories, advisoryCounts(findings))
+			return
+		}
 		fmt.Fprintf(out, "Advisory (%d):\n", advisories)
 		for _, f := range findings {
 			if f.Advisory {
@@ -139,6 +187,27 @@ func writeLintHuman(out io.Writer, findings []lintFinding, problems int) {
 			}
 		}
 	}
+}
+
+// advisoryCounts renders "6 oversized-doc, 750 dir-only", rule names sorted so
+// the line is stable between runs and diffable in a log.
+func advisoryCounts(findings []lintFinding) string {
+	counts := map[string]int{}
+	for _, f := range findings {
+		if f.Advisory {
+			counts[f.Rule]++
+		}
+	}
+	rules := make([]string, 0, len(counts))
+	for rule := range counts {
+		rules = append(rules, rule)
+	}
+	sort.Strings(rules)
+	parts := make([]string, 0, len(rules))
+	for _, rule := range rules {
+		parts = append(parts, fmt.Sprintf("%d %s", counts[rule], rule))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // boundaryAbove reports whether any annotation preceding annLine in file owns
@@ -351,6 +420,12 @@ func lintFindings(res *scanner.Result, tag string, fanOutThreshold int, hasBound
 		}
 	}
 
+	sortFindings(out)
+	return out
+}
+
+// sortFindings orders problems before advisories, then by rule, file and doc.
+func sortFindings(out []lintFinding) {
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if a.Advisory != b.Advisory {
@@ -364,7 +439,6 @@ func lintFindings(res *scanner.Result, tag string, fanOutThreshold int, hasBound
 		}
 		return a.Doc < b.Doc
 	})
-	return out
 }
 
 // fileBoundaryAbove builds the boundaryAbove predicate over real files, reading

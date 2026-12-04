@@ -264,8 +264,20 @@ roots, neither an ancestor of the other — that's the case a list would solve,
 and the case to reopen this on.
 
 ```bash
-docdiff lint [--json]
+docdiff lint [--json] [--summary]
 ```
+
+`--summary` prints advisory findings as one count per rule
+(`Advisory (976): 220 basename-only, 750 dir-only, …`) and still lists every
+problem in full. Use it wherever lint runs on every change: otherwise a repo
+with hundreds of advisory back-link findings prints all of them on every
+passing run.
+
+With `lint.doc_size_budget_kb` set, lint also reports **`oversized-doc`**
+(advisory) for each linked doc larger than the budget. Staleness rewards adding
+text to a doc and nothing rewards removing it, so a doc that agents are told to
+read before every task only ever costs more to read. The budget is off by
+default.
 
 `--json` carries a `revision` field: the commit this binary was built from, read
 from Go's VCS build stamps (suffixed `+dirty` when built over uncommitted
@@ -337,6 +349,8 @@ ci:
 
 lint:
   fan_out_threshold: 3
+  # Report linked docs larger than this as `oversized-doc` (advisory). Off unless set.
+  # doc_size_budget_kb: 100
 
 # Pin check's default scope for this repo ("staged" or "working-tree").
 # check also prints an info note when the other scope has changes it

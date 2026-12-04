@@ -71,6 +71,10 @@ type LintConfig struct {
 	// FanOutThreshold is the number of distinct whole-file doc links on one
 	// source file at which `lint` flags a fan-out smell. Defaults to 3.
 	FanOutThreshold int `yaml:"fan_out_threshold" json:"fan_out_threshold"`
+	// DocSizeBudgetKB is the size at which `lint` reports a linked doc as
+	// oversized (advisory). Zero, the default, turns the check off: a budget
+	// is a project's own judgment and no number is right for every repo.
+	DocSizeBudgetKB int `yaml:"doc_size_budget_kb" json:"doc_size_budget_kb"`
 }
 
 func (c *Config) LintFanOutThreshold() int {
@@ -78,6 +82,14 @@ func (c *Config) LintFanOutThreshold() int {
 		return c.Lint.FanOutThreshold
 	}
 	return 3
+}
+
+// LintDocSizeBudgetKB returns the oversized-doc budget, or 0 when unset.
+func (c *Config) LintDocSizeBudgetKB() int {
+	if c.Lint.DocSizeBudgetKB > 0 {
+		return c.Lint.DocSizeBudgetKB
+	}
+	return 0
 }
 
 // GitignoreRespected reports whether gitignored files should be skipped during

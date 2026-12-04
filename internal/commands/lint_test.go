@@ -227,6 +227,93 @@ func Eof() {}
 	}
 }
 
+// --summary exists for the place lint runs on every change. There the advisory
+// tiers are hundreds of lines nobody acts on per run, and they bury the
+// problems. It must shorten advisories only: a problem collapsed into a count
+// is a gate that fails without saying where.
+func TestLint_SummaryCollapsesAdvisoriesButListsProblems(t *testing.T) {
+	findings := []lintFinding{
+		{Rule: "unlinked", Message: "docs/A.md never mentions src/a.go"},
+		{Rule: "dir-only", Advisory: true, Message: "docs/A.md names src/ but not src/b.go"},
+		{Rule: "dir-only", Advisory: true, Message: "docs/A.md names src/ but not src/c.go"},
+		{Rule: "basename-only", Advisory: true, Message: "docs/A.md names d.go but not its path"},
+	}
+
+	var full, short bytes.Buffer
+	writeLintHuman(&full, findings, 1, false)
+	writeLintHuman(&short, findings, 1, true)
+
+	if !strings.Contains(full.String(), "src/b.go") {
+		t.Fatalf("without --summary every advisory is listed, got:\n%s", full.String())
+	}
+	out := short.String()
+	if !strings.Contains(out, "[unlinked] docs/A.md never mentions src/a.go") {
+		t.Errorf("--summary must still list each problem in full, got:\n%s", out)
+	}
+	if strings.Contains(out, "src/b.go") || strings.Contains(out, "d.go") {
+		t.Errorf("--summary must not list individual advisories, got:\n%s", out)
+	}
+	if !strings.Contains(out, "Advisory (3): 1 basename-only, 2 dir-only") {
+		t.Errorf("--summary should count advisories per rule, sorted by rule, got:\n%s", out)
+	}
+}
+
+func TestOversizedDocFindings(t *testing.T) {
+	res := &scanner.Result{FilesByDoc: map[string][]string{
+		"docs/BIG.md":     {"src/a.go", "src/b.go"},
+		"docs/SMALL.md":   {"src/c.go"},
+		"docs/EXACT.md":   {"src/d.go"},
+		"docs/MISSING.md": {"src/e.go"},
+	}}
+	sizes := map[string]int64{"docs/BIG.md": 200 * 1024, "docs/SMALL.md": 4096, "docs/EXACT.md": 100 * 1024}
+	sizeOf := func(doc string) (int64, bool) {
+		size, ok := sizes[doc]
+		return size, ok
+	}
+
+	findings := oversizedDocFindings(res, 100, sizeOf)
+	if len(findings) != 1 {
+		t.Fatalf("want exactly one finding (over budget only; at-budget and unreadable docs are not reported), got %+v", findings)
+	}
+	f := findings[0]
+	if f.Rule != "oversized-doc" || f.Doc != "docs/BIG.md" || !f.Advisory {
+		t.Errorf("finding = %+v, want an advisory oversized-doc for docs/BIG.md", f)
+	}
+	if !strings.Contains(f.Message, "200 KB") || !strings.Contains(f.Message, "100 KB budget") {
+		t.Errorf("message should state the size and the budget, got: %s", f.Message)
+	}
+}
+
+// The budget is off unless a repo sets it, and when set it must never change
+// the exit code: a size is a prompt to look, not a defect.
+func TestLint_DocSizeBudgetIsOptInAndAdvisory(t *testing.T) {
+	dir := setupTestProject(t)
+	os.WriteFile(filepath.Join(dir, "docs", "API.md"),
+		[]byte("# API\n\nSee src/handler.go.\n\n"+strings.Repeat("padding line\n", 400)), 0644)
+	commitAll(t, dir, "Grow the doc")
+
+	initTestEnv(t, dir)
+	lintJSON, lintSummary = false, false
+
+	var stdout bytes.Buffer
+	lintCmd.SetOut(&stdout)
+	if err := lintCmd.RunE(lintCmd, nil); err != nil {
+		t.Fatalf("precondition: fixture should lint clean, got %v:\n%s", err, stdout.String())
+	}
+	if strings.Contains(stdout.String(), "oversized-doc") {
+		t.Fatalf("no budget configured, so no size finding, got:\n%s", stdout.String())
+	}
+
+	cfg.Lint.DocSizeBudgetKB = 2
+	stdout.Reset()
+	if err := lintCmd.RunE(lintCmd, nil); err != nil {
+		t.Errorf("an oversized doc is advisory and must not fail lint, got %v", err)
+	}
+	if !strings.Contains(stdout.String(), "[oversized-doc] docs/API.md") {
+		t.Errorf("expected an oversized-doc advisory for docs/API.md, got:\n%s", stdout.String())
+	}
+}
+
 // The ack file shipped as {doc: sha}. A repo full of bare acks must keep
 // parsing after upgrading, and adopting this version must not rewrite them.
 func TestAckEntry_BothFormsRoundTrip(t *testing.T) {
