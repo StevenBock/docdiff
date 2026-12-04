@@ -404,3 +404,82 @@ func TestParseHunks_AnnotationOnly(t *testing.T) {
 		t.Error("empty tag must skip classification")
 	}
 }
+
+func TestPathHistoryAndShowFileAtEach(t *testing.T) {
+	dir := setupGitRepo(t)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A body that looks like a batch header: only the declared size may be
+	// trusted to find where it ends.
+	headerLike := "0000000000000000000000000000000000000000 blob 3\nabc\n"
+	write("tracked file.txt", "one\n")
+	run("add", ".")
+	run("commit", "-m", "add tracked")
+	first := run("rev-parse", "HEAD")
+
+	write("other.txt", "unrelated\n")
+	run("add", ".")
+	run("commit", "-m", "touch something else")
+	unrelated := run("rev-parse", "HEAD")
+
+	write("tracked file.txt", headerLike)
+	run("add", ".")
+	run("commit", "-m", "change tracked")
+	second := run("rev-parse", "HEAD")
+
+	g := New(dir)
+	history, err := g.PathHistory("tracked file.txt")
+	if err != nil {
+		t.Fatalf("PathHistory: %v", err)
+	}
+	if len(history) != 2 || history[0].Hash != second || history[1].Hash != first {
+		t.Fatalf("history = %+v, want [%s %s] newest first", history, second, first)
+	}
+	// The real parent of `second` never touched the path; the rewritten one did.
+	if len(history[0].Parents) != 1 || history[0].Parents[0] != first {
+		t.Errorf("parents of newest = %v, want [%s] (the previous commit touching the path, not %s)",
+			history[0].Parents, first, unrelated)
+	}
+	if len(history[1].Parents) != 0 {
+		t.Errorf("the oldest commit touching the path has no parent in its history, got %v", history[1].Parents)
+	}
+
+	versions, err := g.ShowFileAtEach([]string{second, first, unrelated}, "tracked file.txt")
+	if err != nil {
+		t.Fatalf("ShowFileAtEach: %v", err)
+	}
+	if !versions[0].Exists || versions[0].Content != headerLike {
+		t.Errorf("version at second = %+v, want the header-like body intact", versions[0])
+	}
+	if !versions[1].Exists || versions[1].Content != "one\n" {
+		t.Errorf("version at first = %+v", versions[1])
+	}
+	if !versions[2].Exists || versions[2].Content != "one\n" {
+		t.Errorf("version at the unrelated commit = %+v, want the file as it stood then", versions[2])
+	}
+
+	// A path with a space in it, absent at every ref: the echoed input must
+	// not be mistaken for a three-field header.
+	missing, err := g.ShowFileAtEach([]string{first, second}, "never there.txt")
+	if err != nil {
+		t.Fatalf("ShowFileAtEach(missing): %v", err)
+	}
+	if missing[0].Exists || missing[1].Exists {
+		t.Errorf("a path absent at a ref must report Exists=false, got %+v", missing)
+	}
+}

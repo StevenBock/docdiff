@@ -5,6 +5,7 @@ package commands
 import (
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/StevenBock/docdiff/internal/git"
 	"github.com/StevenBock/docdiff/internal/report"
@@ -210,42 +211,147 @@ func resolveAckFloor(g *git.Git, doc, recorded string) (string, bool) {
 	return recorded, false
 }
 
-// reanchorFloor finds the newest commit reachable from HEAD whose committed ack
-// file records `recorded` as the floor for `doc` — i.e. the commit that carried
-// this ack after an amend or squash rewrote the sha it names.
+// reanchorFloor finds the commit that INTRODUCED `recorded` as the floor for
+// `doc` — the commit that carried this ack after an amend or squash rewrote the
+// sha it names. That is the oldest commit of the newest unbroken run of ack-file
+// versions holding the entry, found by walking the ack file's own history.
 //
-// It matches on CONTENT, not on a diff regex. A regex over the diff only sees
-// the entry's key line, which is exactly what stays constant in the
-// `{commit, reason}` form: there the sha lives on a nested line, so a floor
-// update leaves the key line as unchanged context and `git log -G` walks past
-// the real commit to whenever the key was introduced. That resolved the floor
-// BACKWARD, which can only under-report freshness, and made `ack --amend`
-// unable to converge for any doc carrying a reason.
+// Two earlier answers were each wrong in one direction, and the pair is the
+// reason this is a walk rather than a search:
+//
+//   - A diff regex (`git log -G` on the key line) resolved BACKWARD. In the
+//     `{commit, reason}` form the sha lives on a nested line, so a floor update
+//     leaves the key line as unchanged context and the search walks past the
+//     real commit to whenever the key was introduced. `ack --amend` never
+//     converged for a doc carrying a reason. Over-reported staleness only.
+//   - "The newest commit whose ack file records the floor" resolved FORWARD. An
+//     entry nobody touches is still recorded by every later version of the
+//     file, so the newest holder is simply the last commit to touch the file for
+//     ANY doc. One `ack --amend` of one doc moved every other doc's floor up to
+//     that commit and hid whatever had changed under them — and since --amend
+//     always records a sha the amend then discards, that was every floor.
+//
+// The entry's value is what identifies the review, and the first commit to
+// hold that value is the one that made it.
 func reanchorFloor(g *git.Git, doc, recorded string) string {
-	history, err := g.FileHistory(acksFile)
-	if err != nil {
+	h := loadAckHistory(g)
+	if h == nil {
 		return ""
 	}
-	// FileHistory is oldest-first; the newest commit recording this floor is
-	// the one that carried it.
-	for i := len(history) - 1; i >= 0; i-- {
-		content, err := g.ShowFileAt(history[i], acksFile)
-		if err != nil {
-			continue
-		}
-		entries, err := parseAckEntries([]byte(content))
-		if err != nil {
-			continue
-		}
-		if e, ok := entries[doc]; ok && e.Commit == recorded {
-			short, err := g.ResolveShort(history[i])
-			if err != nil {
-				return history[i]
-			}
-			return short
+	holds := func(sha string) bool {
+		e, ok := h.entries[sha][doc]
+		return ok && e.Commit == recorded
+	}
+
+	carrier := ""
+	for _, c := range h.commits {
+		if holds(c.Hash) {
+			carrier = c.Hash
+			break
 		}
 	}
-	return ""
+	if carrier == "" {
+		return ""
+	}
+
+	for {
+		next := ""
+		for _, p := range h.parents[carrier] {
+			if holds(p) {
+				next = p
+				break
+			}
+		}
+		// A version that cannot be parsed cannot show the entry changed, so the
+		// walk continues through it. That can only land earlier than the truth,
+		// and an early floor reports too much rather than hiding a change.
+		if next == "" {
+			for _, p := range h.parents[carrier] {
+				if h.unreadable[p] {
+					next = p
+					break
+				}
+			}
+		}
+		if next == "" {
+			break
+		}
+		carrier = next
+	}
+
+	short, err := g.ResolveShort(carrier)
+	if err != nil {
+		return carrier
+	}
+	return short
+}
+
+// ackHistory is the committed ack file as it stood at every commit that touched
+// it. A commit where the file is absent has an empty entry set: it records
+// nothing. A commit where it does not parse is `unreadable`, which is different
+// — its contents are unknown, not empty.
+type ackHistory struct {
+	commits    []git.PathCommit // newest first
+	parents    map[string][]string
+	entries    map[string]map[string]ackEntry
+	unreadable map[string]bool
+}
+
+// One staleness pass asks about every doc, and each answer needs the same file
+// history, so it is read once per HEAD. Keyed by HEAD because an amend in the
+// same process (tests, `ack --amend` followed by a re-check) changes it.
+var (
+	ackHistoryMu   sync.Mutex
+	ackHistoryHead string
+	ackHistoryMemo *ackHistory
+)
+
+func loadAckHistory(g *git.Git) *ackHistory {
+	head, err := g.HeadFull()
+	if err != nil || head == "" {
+		return nil
+	}
+
+	ackHistoryMu.Lock()
+	defer ackHistoryMu.Unlock()
+	if ackHistoryMemo != nil && ackHistoryHead == head {
+		return ackHistoryMemo
+	}
+
+	commits, err := g.PathHistory(acksFile)
+	if err != nil || len(commits) == 0 {
+		return nil
+	}
+	refs := make([]string, len(commits))
+	for i, c := range commits {
+		refs[i] = c.Hash
+	}
+	versions, err := g.ShowFileAtEach(refs, acksFile)
+	if err != nil {
+		return nil
+	}
+
+	h := &ackHistory{
+		commits:    commits,
+		parents:    make(map[string][]string, len(commits)),
+		entries:    make(map[string]map[string]ackEntry, len(commits)),
+		unreadable: map[string]bool{},
+	}
+	for i, c := range commits {
+		h.parents[c.Hash] = c.Parents
+		if !versions[i].Exists {
+			continue
+		}
+		entries, err := parseAckEntries([]byte(versions[i].Content))
+		if err != nil {
+			h.unreadable[c.Hash] = true
+			continue
+		}
+		h.entries[c.Hash] = entries
+	}
+
+	ackHistoryHead, ackHistoryMemo = head, h
+	return h
 }
 
 // effectiveBaseline picks the review anchor: the newer of the doc's own last

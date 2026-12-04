@@ -1457,3 +1457,136 @@ func Handler() { second() }
 		t.Errorf("acked-with-reason doc should be fresh after --amend, got:\n%s", stdout.String())
 	}
 }
+
+// ackAmendDoc runs `ack <doc> --amend --reason <reason>` against the test repo.
+func ackAmendDoc(t *testing.T, doc, reason string) {
+	t.Helper()
+	ackTo, ackAmend, ackRequired, ackReason = "", true, false, reason
+	defer func() { ackAmend, ackReason = false, "" }()
+	var out bytes.Buffer
+	ackCmd.SetOut(&out)
+	if err := ackCmd.RunE(ackCmd, []string{doc}); err != nil {
+		t.Fatalf("ack %s --amend failed: %v", doc, err)
+	}
+}
+
+func writeHandler(t *testing.T, dir, body string) {
+	t.Helper()
+	src := "package main\n\n// @doc docs/API.md\nfunc Handler() { " + body + " }\n"
+	if err := os.WriteFile(filepath.Join(dir, "src", "handler.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeGuide(t *testing.T, dir, body string) {
+	t.Helper()
+	src := "package main\n\n// @doc docs/GUIDE.md\nfunc Guide() { " + body + " }\n"
+	if err := os.WriteFile(filepath.Join(dir, "src", "guide.go"), []byte(src), 0644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func staleReport(t *testing.T) string {
+	t.Helper()
+	reportStale, reportOrphaned, reportUndocumented = false, false, false
+	reportJSON, reportSARIF, reportCI, reportNoBacklinks = false, false, false, true
+	defer func() { reportNoBacklinks = false }()
+	var out bytes.Buffer
+	reportCmd.SetOut(&out)
+	if err := reportCmd.RunE(reportCmd, nil); err != nil {
+		t.Fatalf("report failed: %v", err)
+	}
+	return out.String()
+}
+
+// An entry nobody touches is still present in every later version of the ack
+// file. Re-anchoring to "the newest commit that records the floor" therefore
+// landed on the last commit to touch the file for ANY doc: acking GUIDE.md moved
+// API.md's floor up to that commit and hid the handler change made in between.
+// Found on a real repo, where one unrelated ack flipped two stale docs to fresh.
+func TestAckAmend_UnrelatedAckDoesNotMoveAnotherDocsFloor(t *testing.T) {
+	dir := setupTestProject(t)
+	writeGuide(t, dir, "")
+	commitAll(t, dir, "Add guide code")
+	initTestEnv(t, dir)
+
+	writeHandler(t, dir, "first()")
+	commitAll(t, dir, "Change handler once")
+	ackAmendDoc(t, "docs/API.md", "reviewed the first change")
+	apiAck := runGit(t, dir, "rev-parse", "--short", "HEAD")
+
+	// Unreviewed: API.md is behind from here on.
+	writeHandler(t, dir, "second()")
+	commitAll(t, dir, "Change handler again, no review")
+
+	if out := staleReport(t); !strings.Contains(out, "docs/API.md") {
+		t.Fatalf("precondition: API.md should be stale after the unreviewed change, got:\n%s", out)
+	}
+
+	writeGuide(t, dir, "changed()")
+	commitAll(t, dir, "Change guide")
+	ackAmendDoc(t, "docs/GUIDE.md", "reviewed the guide change")
+
+	acks, err := loadAcks(dir)
+	if err != nil {
+		t.Fatalf("loadAcks: %v", err)
+	}
+	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", acks["docs/API.md"])
+	if !reanchored {
+		t.Fatalf("API.md's recorded sha was amended away, so it must re-anchor; got floor=%s", floor)
+	}
+	if floor != apiAck {
+		t.Errorf("API.md floor re-anchored to %s, want %s (the commit that carried its ack) — an ack of another doc must not move it",
+			floor, apiAck)
+	}
+
+	out := staleReport(t)
+	if !strings.Contains(out, "! docs/API.md") {
+		t.Errorf("API.md has an unreviewed change and must stay stale after GUIDE.md is acked, got:\n%s", out)
+	}
+	if strings.Contains(out, "! docs/GUIDE.md") {
+		t.Errorf("GUIDE.md was just acked and must be fresh, got:\n%s", out)
+	}
+}
+
+// A committed ack file that does not parse cannot show that an entry changed,
+// so the walk continues through it instead of stopping at it. Stopping would
+// anchor on the newer side of the gap and call the changes inside it reviewed.
+func TestReanchor_WalksThroughAnUnreadableAckFile(t *testing.T) {
+	dir := setupTestProject(t)
+	initTestEnv(t, dir)
+
+	writeHandler(t, dir, "first()")
+	commitAll(t, dir, "Change handler once")
+	ackAmendDoc(t, "docs/API.md", "reviewed the first change")
+	apiAck := runGit(t, dir, "rev-parse", "--short", "HEAD")
+	valid, err := os.ReadFile(filepath.Join(dir, ".docdiff-acks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(dir, ".docdiff-acks.json"), []byte("{ not json"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeHandler(t, dir, "second()")
+	commitAll(t, dir, "Corrupt the ack file and change the handler")
+
+	// Restored with one extra trailing newline, so the commit touches the file
+	// while leaving API.md's entry exactly as recorded.
+	if err := os.WriteFile(filepath.Join(dir, ".docdiff-acks.json"), append(valid, '\n'), 0644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, dir, "Restore the ack file")
+
+	acks, err := loadAcks(dir)
+	if err != nil {
+		t.Fatalf("loadAcks: %v", err)
+	}
+	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", acks["docs/API.md"])
+	if !reanchored || floor != apiAck {
+		t.Errorf("floor = %s (reanchored=%v), want %s: the unreadable version must not end the walk", floor, reanchored, apiAck)
+	}
+	if out := staleReport(t); !strings.Contains(out, "! docs/API.md") {
+		t.Errorf("the handler change made while the ack file was unreadable is unreviewed, got:\n%s", out)
+	}
+}

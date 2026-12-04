@@ -80,15 +80,34 @@ the ack in the same commit as the code it reviews, `ack --amend` folds
 for acking a backlog of already-landed work, where amending an unrelated commit
 rewrites a sha other floors name. Because a commit cannot contain its own hash in
 the ack file, amended-away floors are re-anchored from the ack entry's committed
-history when staleness is computed — by **content** (`reanchorFloor`: the newest
-commit whose committed ack file records that floor), never by a diff regex. A
-regex over the diff only sees the entry's *key* line, which is exactly what stays
-constant in the `{commit, reason}` form, so it walked back to whenever the key was
-introduced and resolved the floor BACKWARD: first acks converged under `--amend`,
-every re-ack of the same doc did not. Backward-only, so it over-reported staleness
-rather than hiding drift. If no commit records the floor, nothing is re-anchored,
-the baseline falls back to the doc's own commit, and `explain` says UNRESOLVED
-rather than printing a floor that silently did nothing.
+history when staleness is computed — by **content** (`reanchorFloor`), to the
+commit that **introduced** that floor for that doc: the oldest commit of the
+newest unbroken run of ack-file versions holding the entry, walked along the ack
+file's own history (`PathHistory`, whose parents are the previous commits that
+touched the file, so merges are followed rather than flattened). Two earlier
+answers were each wrong in one direction:
+
+- **A diff regex resolved BACKWARD.** It only sees the entry's *key* line, which
+  is exactly what stays constant in the `{commit, reason}` form, so it walked
+  back to whenever the key was introduced: first acks converged under `--amend`,
+  every re-ack of the same doc did not. It over-reported staleness.
+- **"The newest commit whose ack file records the floor" resolved FORWARD.** An
+  entry nobody touches is still present in every later version of the file, so
+  the newest holder is the last commit to touch the file for *any* doc. One
+  `ack --amend` of one doc moved every other doc's floor to that commit and hid
+  whatever had changed under them. Since `--amend` always records a sha the amend
+  then discards, that was every floor in a repo that uses it. This one
+  **under-reported** staleness, which is the direction that matters: the tool
+  said "up to date" about docs with unreviewed changes.
+
+The second defect passed every test for months because each fixture acked one
+doc. It took two docs and an unrelated ack to show it
+(`TestAckAmend_UnrelatedAckDoesNotMoveAnotherDocsFloor`) — the same lesson as
+the fixture note below. A committed ack file that does not parse cannot show
+that an entry changed, so the walk continues through it; that can only land
+early, which over-reports. If no commit records the floor, nothing is
+re-anchored, the baseline falls back to the doc's own commit, and `explain` says
+UNRESOLVED rather than printing a floor that silently did nothing.
 
 ### Core Flow
 
@@ -130,8 +149,7 @@ Reads `.docdiff.yaml` or `.docdiff.json` from project root. Key settings:
 - `include/exclude` - Glob patterns for file scanning. A pattern without a `/` matches the basename at any depth (gitignore-like).
 - `respect_gitignore` - Skip files git ignores via `git check-ignore` (default `true`)
 - `ci.fail_on_stale` - Exit code behavior
-- `lint.fan_out_threshold` - Whole-file links on one file before `lint` flags fan-out (default `3`)
-- `check.scope` - Pin check's default changed-set source per repo (`staged` or `working-tree`); `--staged`/`--files` flags still win. Scope is never inferred from tree state (check-before-staging would narrow to an empty set). Human output notes files the chosen scope leaves out (staged mode) or silently includes (working-tree mode with a dirty index).
+- `lint.fan_out_threshold` - Whole-file links on one file before `lint` flags fan-out (default `3`)- `check.scope` - Pin check's default changed-set source per repo (`staged` or `working-tree`); `--staged`/`--files` flags still win. Scope is never inferred from tree state (check-before-staging would narrow to an empty set). Human output notes files the chosen scope leaves out (staged mode) or silently includes (working-tree mode with a dirty index).
 - `docs.<path>.path_prefix` - What that doc's relative paths hang off (e.g. `src-tauri/src/`), for docs that don't write repo-root-relative paths. Resolution order: literal path, then the declared prefix, then **each parent of the prefix** (`prefixChain` in `internal/docparse`). The walk-up is why this is a single string and not a list — docs that declare a root normally carve out a nested exception ("relative to `src-tauri/src/` unless they begin with `crates/`"), and one declaration covers both. A list is only warranted if a doc turns up with two roots that aren't nested; don't add one speculatively.
 - `docs.<path>.gate: structural` - Inverts flagging polarity for that doc: annotation-map changes and linked-file add/delete/rename gate (`check`) and stale (`report`); body edits do not. Pure annotation moves within a file (equal per-doc multisets of scopes over annotation-only hunks) never gate; an annotation changed inside a code hunk gates conservatively. Shared logic in `internal/commands/structural.go` (`annotationDeltasByFile`, `structuralTriggers`); applied in `check`'s structural pass and `computeStaleDocs` (whole-repo diff + `--name-status` per baseline, cached). Diff-backed modes only — `--files` mode keeps normal behavior for these docs.
 

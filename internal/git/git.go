@@ -169,6 +169,96 @@ func (g *Git) ShowFileAt(ref, path string) (string, error) {
 	return g.run("show", ref+":"+path)
 }
 
+// PathCommit is one commit that touched a path. Parents are the nearest
+// ancestors that ALSO touched it (git's history simplification), so walking
+// them follows the path's own history through merges without a linear order.
+type PathCommit struct {
+	Hash    string
+	Parents []string
+}
+
+// PathHistory returns the commits on HEAD touching path, newest first.
+func (g *Git) PathHistory(path string) ([]PathCommit, error) {
+	// --parents is what rewrites %P to the simplified history; without it %P
+	// names the real parents, which mostly did not touch the path.
+	out, err := g.run("log", "--parents", "--format=%H %P", "HEAD", "--", path)
+	if err != nil {
+		return nil, err
+	}
+	var commits []PathCommit
+	for _, line := range splitNonEmpty(out) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		commits = append(commits, PathCommit{Hash: fields[0], Parents: fields[1:]})
+	}
+	return commits, nil
+}
+
+// FileVersion is path's content at one ref. Exists is false when the path is
+// absent there (deleted, or not yet added).
+type FileVersion struct {
+	Content string
+	Exists  bool
+}
+
+// ShowFileAtEach returns path's content at every ref, in ref order, from a
+// single git process. A caller reading one file across hundreds of commits
+// would otherwise pay one `git show` per commit.
+func (g *Git) ShowFileAtEach(refs []string, path string) ([]FileVersion, error) {
+	versions := make([]FileVersion, len(refs))
+	if len(refs) == 0 {
+		return versions, nil
+	}
+
+	var stdin strings.Builder
+	for _, ref := range refs {
+		stdin.WriteString(ref + ":" + path + "\n")
+	}
+
+	cmd := exec.Command("git", "cat-file", "--batch")
+	cmd.Dir = g.workDir
+	cmd.Stdin = strings.NewReader(stdin.String())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git cat-file --batch: %w: %s", err, stderr.String())
+	}
+
+	// Each reply is `<oid> <type> <size>\n<size bytes>\n`, or `<input> missing\n`.
+	// The size is the only safe way through the body: content may contain
+	// anything, including lines that look like a header.
+	rest := stdout.Bytes()
+	for i := range refs {
+		nl := bytes.IndexByte(rest, '\n')
+		if nl < 0 {
+			return nil, fmt.Errorf("git cat-file --batch: truncated reply for %s", refs[i])
+		}
+		line := string(rest[:nl])
+		rest = rest[nl+1:]
+		// Checked by suffix, not field count: the echoed input is the path, and
+		// a path with a space in it would otherwise split into a fake header.
+		if strings.HasSuffix(line, " missing") {
+			continue
+		}
+		header := strings.Fields(line)
+		if len(header) != 3 {
+			return nil, fmt.Errorf("git cat-file --batch: unexpected reply %q for %s", line, refs[i])
+		}
+		size, err := strconv.Atoi(header[2])
+		if err != nil || size < 0 || size+1 > len(rest) {
+			return nil, fmt.Errorf("git cat-file --batch: malformed reply for %s", refs[i])
+		}
+		if header[1] == "blob" {
+			versions[i] = FileVersion{Content: string(rest[:size]), Exists: true}
+		}
+		rest = rest[size+1:]
+	}
+	return versions, nil
+}
+
 // CommitCount returns the number of commits on HEAD touching path.
 func (g *Git) CommitCount(path string) (int, error) {
 	out, err := g.run("rev-list", "--count", "HEAD", "--", path)
