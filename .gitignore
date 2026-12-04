@@ -4,5 +4,6 @@ bin
 /docdiff
 
 # Local dev tooling (Hangar)
+.codex/
 .mcp.json
 hangar.yml
