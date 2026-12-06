@@ -484,13 +484,34 @@ func TestDeadRefFindings_AdvisoryAndSkipsIgnored(t *testing.T) {
 		}
 		return out
 	}
-	got := deadRefFindings(cands, alive, ignored)
+	got := deadRefFindings(cands, alive, ignored, false, nil)
 	if len(got) != 1 {
 		t.Fatalf("deadRefFindings = %+v, want only src/gone.go", got)
 	}
 	f := got[0]
 	if f.Rule != "dead-ref" || !f.Advisory || f.File != "src/gone.go" || f.Doc != "docs/A.md" || f.Line != 4 {
 		t.Errorf("finding = %+v, want advisory dead-ref for src/gone.go at docs/A.md:4", f)
+	}
+}
+
+// With the gate on, a living doc's dead reference is a problem; a dated
+// record's is reported under its own advisory rule instead of being dropped.
+func TestDeadRefFindings_GateAndDatedRecords(t *testing.T) {
+	cands := map[string][]docparse.FileReference{
+		"docs/LIVE.md":           {{Path: "src/gone.go", Line: 2}},
+		"docs/audits/2026-07.md": {{Path: "src/old.go", Line: 9}},
+	}
+	alive := func(_, _ string) bool { return false }
+	isRecord := func(doc string) bool { return strings.HasPrefix(doc, "docs/audits/") }
+	byDoc := map[string]lintFinding{}
+	for _, f := range deadRefFindings(cands, alive, nil, true, isRecord) {
+		byDoc[f.Doc] = f
+	}
+	if f := byDoc["docs/LIVE.md"]; f.Rule != "dead-ref" || f.Advisory {
+		t.Errorf("living doc = %+v, want gating dead-ref", f)
+	}
+	if f := byDoc["docs/audits/2026-07.md"]; f.Rule != "dead-ref-record" || !f.Advisory {
+		t.Errorf("dated record = %+v, want advisory dead-ref-record", f)
 	}
 }
 
@@ -537,5 +558,49 @@ Renamed: src/old/name.go
 	}
 	if len(dead) != 2 || dead["src/deep/gone_test.go"].Doc != "docs/GUIDE.md" || !dead["src/old/name.go"].Advisory {
 		t.Errorf("dead-ref = %+v, want exactly src/deep/gone_test.go and src/old/name.go, advisory", dead)
+	}
+}
+
+// The config switch reaches the command: `lint.dead_refs.gate` turns a living
+// doc's dead reference into a problem, and a `dated_records` glob keeps a
+// record's reference advisory under its own rule.
+func TestLint_DeadRefGateFromConfig(t *testing.T) {
+	dir := setupTestProject(t)
+	os.WriteFile(filepath.Join(dir, ".docdiff.yaml"), []byte(`lint:
+  dead_refs:
+    gate: true
+    dated_records:
+      - "docs/records/**"
+`), 0644)
+	os.MkdirAll(filepath.Join(dir, "docs", "records"), 0755)
+	os.WriteFile(filepath.Join(dir, "docs", "LIVE.md"), []byte("# Live\n\nSee src/old/live.go here\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "docs", "records", "audit.md"), []byte("# Audit\n\nWe read src/old/audited.go here\n"), 0644)
+	commitAll(t, dir, "Add gate fixtures")
+
+	initTestEnv(t, dir)
+	lintJSON = true
+	t.Cleanup(func() { lintJSON = false })
+
+	var stdout bytes.Buffer
+	lintCmd.SetOut(&stdout)
+	_ = lintCmd.RunE(lintCmd, nil)
+
+	var out struct {
+		Findings []lintFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("lint --json: %v\n%s", err, stdout.String())
+	}
+	got := map[string]lintFinding{}
+	for _, f := range out.Findings {
+		if strings.HasPrefix(f.Rule, "dead-ref") {
+			got[f.File] = f
+		}
+	}
+	if f := got["src/old/live.go"]; f.Rule != "dead-ref" || f.Advisory {
+		t.Errorf("living doc finding = %+v, want gating dead-ref", f)
+	}
+	if f := got["src/old/audited.go"]; f.Rule != "dead-ref-record" || !f.Advisory {
+		t.Errorf("record finding = %+v, want advisory dead-ref-record", f)
 	}
 }

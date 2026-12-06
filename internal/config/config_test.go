@@ -291,3 +291,40 @@ func TestLoad_DocPolicies(t *testing.T) {
 		t.Error("docs/API.md has no structural gate")
 	}
 }
+
+func TestLoad_DeadRefs(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Lint.DeadRefs.Gate || cfg.IsDatedRecord("docs/x-audit-2026.md") {
+		t.Error("dead_refs must default to advisory with no records")
+	}
+
+	os.WriteFile(filepath.Join(dir, ".docdiff.yaml"), []byte(`lint:
+  dead_refs:
+    gate: true
+    dated_records:
+      - "docs/designs/*-audit-*.md"
+      - "docs/baselines/**"
+      - "[bad"
+`), 0644)
+	cfg, err = Load(dir)
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.Lint.DeadRefs.Gate {
+		t.Error("gate: true not loaded")
+	}
+	for doc, want := range map[string]bool{
+		"docs/designs/style-audit-2026-07.md": true,
+		"docs/baselines/deep/ssh.md":          true,
+		"docs/designs/plan.md":                false,
+		"docs/MODULES.md":                     false,
+	} {
+		if got := cfg.IsDatedRecord(doc); got != want {
+			t.Errorf("IsDatedRecord(%q) = %v, want %v", doc, got, want)
+		}
+	}
+}

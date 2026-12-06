@@ -302,6 +302,26 @@ claims), bare filenames (no location to check), globs, `<placeholders>`,
 (generated or build output). A path that ends a sentence (`see a/b.go.`) is not
 read as a path by docdiff's parser, so it is not checked either.
 
+Once a repo's living docs are clean, make the rule gate:
+
+```yaml
+lint:
+  dead_refs:
+    gate: true            # a dead reference in a living doc fails lint
+    dated_records:        # docs that record a past moment keep old paths
+      - docs/designs/*-audit-*.md
+      - docs/baselines/**
+```
+
+Without `gate` the rule stays advisory, so nothing changes for a repo that does
+not opt in. A doc matching a `dated_records` glob (an audit, a baseline, an
+incident write-up) is meant to name files as they were then, so its dead
+references are reported under the separate advisory rule `dead-ref-record`
+instead of `dead-ref`. They still show in the `--summary` counts, so a record
+that also carries a fixable typo stays findable, but they never fail the run.
+Exempt only records: a living doc listed there to make the gate pass hides the
+very rot the rule exists to catch.
+
 `--json` carries a `revision` field: the commit this binary was built from, read
 from Go's VCS build stamps (suffixed `+dirty` when built over uncommitted
 changes, empty when built with `-buildvcs=false`). It is not a hand-maintained

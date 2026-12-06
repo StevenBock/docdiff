@@ -73,7 +73,7 @@ in one commit keeps it fresh. There is no metadata file and nothing to sync.
 - ` + "`docdiff changes <doc>`" + ` — Show code changes since a doc was last committed (--ai, --working-tree, --staged)
 - ` + "`docdiff ack <doc>`" + `   — Mark a doc reviewed when its code changed but the doc needed NO edit (records a floor commit in .docdiff-acks.json; --to <ref>)
 - ` + "`docdiff graph`" + `      — Output doc-to-file relationship graph (DOT or --mermaid)
-- ` + "`docdiff lint`" + `       — Annotation-map hygiene (--summary, --json). Problems exit non-zero; advisories include ` + "`dead-ref`" + `, a doc naming a path that no longer exists — the only signal for renamed files the scan excludes
+- ` + "`docdiff lint`" + `       — Annotation-map hygiene (--summary, --json). Problems exit non-zero; advisories include ` + "`dead-ref`" + `, a doc naming a path that no longer exists — the only signal for renamed files the scan excludes (it gates when ` + "`lint.dead_refs.gate`" + ` is set; ` + "`lint.dead_refs.dated_records`" + ` globs exempt dated records)
 - ` + "`docdiff onboard`" + `    — Print these instructions
 
 ## Configuration

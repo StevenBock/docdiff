@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bmatcuk/doublestar/v4"
 	"gopkg.in/yaml.v3"
 )
 
@@ -79,6 +80,30 @@ type LintConfig struct {
 	// DocSourceRatioMinKB exempts docs smaller than this from the ratio check.
 	// Defaults to 32.
 	DocSourceRatioMinKB int `yaml:"doc_source_ratio_min_kb" json:"doc_source_ratio_min_kb"`
+	// DeadRefs controls the `dead-ref` rule. Off by default it is advisory,
+	// so a repo that never sets it sees no change in its exit code.
+	DeadRefs DeadRefsConfig `yaml:"dead_refs" json:"dead_refs"`
+}
+
+type DeadRefsConfig struct {
+	// Gate makes a dead reference in a living doc a problem (non-zero exit).
+	Gate bool `yaml:"gate" json:"gate"`
+	// DatedRecords are globs (doublestar, repo-relative) for docs that record
+	// a past moment — audits, baselines, incident notes — and should keep
+	// naming files as they were then. Their dead references are reported
+	// under the advisory rule `dead-ref-record` and never gate.
+	DatedRecords []string `yaml:"dated_records" json:"dated_records"`
+}
+
+// IsDatedRecord reports whether a doc matches a `lint.dead_refs.dated_records`
+// glob. A malformed glob matches nothing.
+func (c *Config) IsDatedRecord(doc string) bool {
+	for _, pattern := range c.Lint.DeadRefs.DatedRecords {
+		if ok, err := doublestar.Match(pattern, doc); err == nil && ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Config) LintFanOutThreshold() int {

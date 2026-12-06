@@ -81,7 +81,12 @@ Advisory (never affects the exit code):
                    file (mcp/x.rs for src/mcp/x.rs). Skipped, to keep false
                    positives near zero: fenced code, bare filenames, globs,
                    <placeholders>, $VARS and ~ paths, URLs, ../ paths, and
-                   gitignored output
+                   gitignored output. Not checked: a path that ends a
+                   sentence (a.go. reads as no path). Set lint.dead_refs.gate
+                   to make it a problem; docs matching
+                   lint.dead_refs.dated_records report as dead-ref-record
+  dead-ref-record  a dead reference in a dated record (an audit or baseline
+                   that should keep naming files as they were); never gates
 
 --summary prints advisory findings as one count per rule instead of one line
 each. Problems are always listed in full. Use it where lint runs on every
@@ -123,7 +128,7 @@ func runLint(cmd *cobra.Command, args []string) error {
 		}
 		findings = append(findings, docHeavyFindings(scanResult, maxPct, cfg.LintDocSourceRatioMinKB(), docSize, linkedSourceBytes(scanResult))...)
 	}
-	findings = append(findings, deadRefFindings(docPathCandidates(scanResult), workingTreeAlive(rootDir), gitIgnored(rootDir))...)
+	findings = append(findings, deadRefFindings(docPathCandidates(scanResult), workingTreeAlive(rootDir), gitIgnored(rootDir), cfg.Lint.DeadRefs.Gate, cfg.IsDatedRecord)...)
 	sortFindings(findings)
 
 	out := cmd.OutOrStdout()
@@ -176,11 +181,17 @@ func docPathCandidates(res *scanner.Result) map[string][]docparse.FileReference 
 // it on review, so nothing else would notice the doc now points at nothing.
 // Existence is checked on disk, not against the scan, for exactly that reason.
 //
-// Advisory: the remedy is an edit to prose, and the parser's idea of "a path"
-// is a heuristic. A candidate is dropped when alive says it resolves, and the
-// survivors are dropped when git ignores them — a reference to generated or
-// build output (`target/`, `dist/`) is not dead just because nothing was built.
-func deadRefFindings(cands map[string][]docparse.FileReference, alive func(doc, ref string) bool, ignored func(paths []string) map[string]bool) []lintFinding {
+// Advisory by default: the remedy is an edit to prose, and the parser's idea
+// of "a path" is a heuristic. A repo that has cleaned up its docs opts in with
+// `lint.dead_refs.gate`. Docs matching `lint.dead_refs.dated_records` are
+// records of a past moment, so their dead references are expected: they are
+// reported as the advisory rule `dead-ref-record` (still counted, never
+// gating) rather than dropped, so a record that also cites a living path
+// typo stays findable. A candidate is dropped when alive says it resolves,
+// and the survivors are dropped when git ignores them — a reference to
+// generated or build output (`target/`, `dist/`) is not dead just because
+// nothing was built.
+func deadRefFindings(cands map[string][]docparse.FileReference, alive func(doc, ref string) bool, ignored func(paths []string) map[string]bool, gate bool, isRecord func(doc string) bool) []lintFinding {
 	type dead struct {
 		doc string
 		ref docparse.FileReference
@@ -204,12 +215,24 @@ func deadRefFindings(cands map[string][]docparse.FileReference, alive func(doc, 
 		if skip[d.ref.Path] {
 			continue
 		}
+		if isRecord != nil && isRecord(d.doc) {
+			out = append(out, lintFinding{
+				Rule:     "dead-ref-record",
+				File:     d.ref.Path,
+				Line:     d.ref.Line,
+				Doc:      d.doc,
+				Advisory: true,
+				Message: fmt.Sprintf("%s:%d names %s, which no longer exists; the doc is a dated record (lint.dead_refs.dated_records), so it may keep the old path",
+					d.doc, d.ref.Line, d.ref.Path),
+			})
+			continue
+		}
 		out = append(out, lintFinding{
 			Rule:     "dead-ref",
 			File:     d.ref.Path,
 			Line:     d.ref.Line,
 			Doc:      d.doc,
-			Advisory: true,
+			Advisory: !gate,
 			Message: fmt.Sprintf("%s:%d names %s, which does not exist in the working tree — renamed or deleted? Point it at the new path or drop it",
 				d.doc, d.ref.Line, d.ref.Path),
 		})
