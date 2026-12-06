@@ -465,3 +465,77 @@ func TestLintFindings_UnknownBoundaryGates(t *testing.T) {
 		}
 	}
 }
+
+func TestDeadRefFindings_AdvisoryAndSkipsIgnored(t *testing.T) {
+	cands := map[string][]docparse.FileReference{
+		"docs/A.md": {
+			{Path: "src/live.go", Line: 3},
+			{Path: "src/gone.go", Line: 4},
+			{Path: "dist/bundle.js", Line: 5},
+		},
+	}
+	alive := func(_, ref string) bool { return ref == "src/live.go" }
+	ignored := func(paths []string) map[string]bool {
+		out := map[string]bool{}
+		for _, p := range paths {
+			if strings.HasPrefix(p, "dist/") {
+				out[p] = true
+			}
+		}
+		return out
+	}
+	got := deadRefFindings(cands, alive, ignored)
+	if len(got) != 1 {
+		t.Fatalf("deadRefFindings = %+v, want only src/gone.go", got)
+	}
+	f := got[0]
+	if f.Rule != "dead-ref" || !f.Advisory || f.File != "src/gone.go" || f.Doc != "docs/A.md" || f.Line != 4 {
+		t.Errorf("finding = %+v, want advisory dead-ref for src/gone.go at docs/A.md:4", f)
+	}
+}
+
+// The rule exists for files the scan does not read: an excluded test file a
+// doc names must still count as alive while it exists, and as dead once gone.
+// Short names (a path tail), the doc's declared prefix, and paths relative to
+// the doc must all resolve, and gitignored output must never be reported.
+func TestLint_DeadRefIntegration(t *testing.T) {
+	dir := setupTestProject(t)
+	os.WriteFile(filepath.Join(dir, ".docdiff.yaml"), []byte("exclude:\n  - \"*_test.go\"\n"), 0644)
+	os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("dist/\n"), 0644)
+	os.MkdirAll(filepath.Join(dir, "src", "deep"), 0755)
+	os.WriteFile(filepath.Join(dir, "src", "deep", "kept_test.go"), []byte("package deep\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "src", "deep", "gone_test.go"), []byte("package deep\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "docs", "sub.md"), []byte("# Sub\n"), 0644)
+	os.WriteFile(filepath.Join(dir, "docs", "GUIDE.md"), []byte(`# Guide
+
+Tests live in src/deep/kept_test.go and src/deep/gone_test.go here
+Short name deep/kept_test.go, relative ./sub.md, build output dist/app.js here
+Renamed: src/old/name.go
+`), 0644)
+	commitAll(t, dir, "Add dead-ref fixtures")
+	os.Remove(filepath.Join(dir, "src", "deep", "gone_test.go"))
+
+	initTestEnv(t, dir)
+	lintJSON = true
+	t.Cleanup(func() { lintJSON = false })
+
+	var stdout bytes.Buffer
+	lintCmd.SetOut(&stdout)
+	_ = lintCmd.RunE(lintCmd, nil) // setupTestProject docs gate on unlinked; only the JSON matters
+
+	var out struct {
+		Findings []lintFinding `json:"findings"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("lint --json: %v\n%s", err, stdout.String())
+	}
+	dead := map[string]lintFinding{}
+	for _, f := range out.Findings {
+		if f.Rule == "dead-ref" {
+			dead[f.File] = f
+		}
+	}
+	if len(dead) != 2 || dead["src/deep/gone_test.go"].Doc != "docs/GUIDE.md" || !dead["src/old/name.go"].Advisory {
+		t.Errorf("dead-ref = %+v, want exactly src/deep/gone_test.go and src/old/name.go, advisory", dead)
+	}
+}

@@ -201,6 +201,90 @@ func (p *Parser) ParseWith(content []byte, opts Options) []FileReference {
 	return refs
 }
 
+// PrefixChain exposes the declared-prefix walk resolve uses, so callers that
+// check paths against the working tree resolve them exactly as matching does.
+func PrefixChain(prefix string) []string { return prefixChain(prefix) }
+
+// PathCandidates returns every path a doc's prose names as a claim, whether or
+// not it resolves to a known file: the input to the dead-reference check.
+//
+// It errs hard toward silence, because a finding nobody can act on teaches
+// people to ignore the rule:
+//   - fenced code blocks are skipped, as in Parse (a command example is not a
+//     claim);
+//   - a token must contain a '/': a bare filename names no location, so
+//     "missing" cannot be decided;
+//   - a token touching a glob, placeholder or variable character is skipped
+//     (specialBefore/specialAfter) — `src/**/x.ts`, `src/<name>.ts`,
+//     `$HOME/a/b.sh`, `~/x/y.sh`, `crate::a/b.rs`;
+//   - URLs and paths with `..` segments (outside or above the doc) are skipped.
+//
+// Brace lists (`dir/{a,b}.go`) are expanded, since each listed file is claimed.
+func (p *Parser) PathCandidates(content []byte) []FileReference {
+	if p.pattern == nil {
+		return nil
+	}
+	var refs []FileReference
+	seen := make(map[string]bool)
+	collect := func(line string, lineNum int) {
+		for _, m := range p.pattern.FindAllStringSubmatchIndex(line, -1) {
+			if len(m) < 6 || !isPathBoundary(line, m[0], m[1]) || isURL(line, m[0]) {
+				continue
+			}
+			if touchesSpecial(line, m[0]-1, specialBefore) || touchesSpecial(line, m[1], specialAfter) {
+				continue
+			}
+			raw := line[m[2]:m[3]] + line[m[4]:m[5]]
+			if strings.HasPrefix(raw, "../") || strings.Contains(raw, "/../") {
+				continue
+			}
+			ref := normalizePath(raw)
+			if !strings.Contains(ref, "/") || seen[ref] {
+				continue
+			}
+			seen[ref] = true
+			refs = append(refs, FileReference{Path: ref, Line: lineNum})
+		}
+	}
+
+	scanner := bufio.NewScanner(bytes.NewReader(content))
+	lineNum := 0
+	inCodeBlock := false
+	for scanner.Scan() {
+		lineNum++
+		line := scanner.Text()
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCodeBlock = !inCodeBlock
+			continue
+		}
+		if inCodeBlock {
+			continue
+		}
+		collect(line, lineNum)
+		if expanded := expandBraces(line); expanded != "" {
+			collect(expanded, lineNum)
+		}
+	}
+	return refs
+}
+
+// Glob, placeholder, and variable characters. A ':' after a path is a line
+// number (`a/b.go:42`) and stays a claim; before one it is `crate::a/b.rs` or
+// `host:path`.
+const (
+	specialBefore = "*?<>$%~{}[]@:"
+	specialAfter  = "*?<>$%{}[]@"
+)
+
+// touchesSpecial reports whether line[i] is one of set. Out-of-range positions
+// are not special.
+func touchesSpecial(line string, i int, set string) bool {
+	if i < 0 || i >= len(line) {
+		return false
+	}
+	return strings.IndexByte(set, line[i]) >= 0
+}
+
 var bracePattern = regexp.MustCompile(`([A-Za-z0-9_./\\-]*)\{([^{}]+)\}([A-Za-z0-9_./\\-]*)`)
 
 // maxBraceAlternatives caps one group's expansion; a doc listing more sibling

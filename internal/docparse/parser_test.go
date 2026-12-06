@@ -341,3 +341,34 @@ func TestParser_WeakMentions(t *testing.T) {
 		}
 	}
 }
+
+// PathCandidates feeds the dead-ref lint, so every case here is a false
+// positive it must not produce, plus the claims it must keep.
+func TestParser_PathCandidates(t *testing.T) {
+	p := New(nil, []string{".go", ".ts", ".md", ".sh", ".rs"})
+	content := "" +
+		"Moved to src/gone.go and src/kept.ts:42.\n" + // 1: two claims, line suffix ok
+		"Bare name handler.go names no location.\n" + // 2: no '/'
+		"Glob src/**/x.ts and src/*.go and src/<name>.ts\n" + // 3: globs, placeholder
+		"Vars $HOME/bin/run.sh and ~/x/y.sh and crate::mod/a.rs\n" + // 4
+		"URL https://example.com/a/b.go and up ../other/repo.go\n" + // 5
+		"```\n" + // 6
+		"go run cmd/fenced.go\n" + // 7: fenced command example
+		"```\n" + // 8
+		"Siblings pkg/{one,two}.go\n" // 9: braces expand
+	got := p.PathCandidates([]byte(content))
+	want := []FileReference{
+		{Path: "src/gone.go", Line: 1},
+		{Path: "src/kept.ts", Line: 1},
+		{Path: "pkg/one.go", Line: 9},
+		{Path: "pkg/two.go", Line: 9},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("PathCandidates = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("PathCandidates[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

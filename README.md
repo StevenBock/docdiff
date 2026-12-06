@@ -268,7 +268,7 @@ docdiff lint [--json] [--summary]
 ```
 
 `--summary` prints advisory findings as one count per rule
-(`Advisory (976): 220 basename-only, 750 dir-only, …`) and still lists every
+(`Advisory (976): 220 basename-only, 27 dead-ref, 750 dir-only, …`) and still lists every
 problem in full. Use it wherever lint runs on every change: otherwise a repo
 with hundreds of advisory back-link findings prints all of them on every
 passing run.
@@ -284,6 +284,23 @@ only the lines it owns. Docs under `lint.doc_source_ratio_min_kb` (default 32)
 are exempt, and so is a doc with no measurable source. Source in a language
 docdiff does not scan is not counted, so a doc over mostly-unscanned code reads
 heavier than it is. The check is off by default.
+
+**`dead-ref`** (advisory) reports a path a doc names that does not exist in the
+working tree — almost always a file that was renamed or deleted after the doc
+was written. It checks the disk, not the scan, so it also covers files your
+config excludes. That matters: once test files (say) are excluded, renaming one
+puts no doc on review, and this rule is the only thing that notices the doc now
+points at nothing.
+
+A reference counts as alive when it exists from the repo root, under the doc's
+`path_prefix` (or a parent of it), relative to the doc's own
+directory, or as the tail of a real file — `mcp/x.rs` in prose about one
+subsystem is shorthand for `src/mcp/x.rs`, not a dead link. To keep false
+positives near zero, the rule skips fenced code blocks (command examples are not
+claims), bare filenames (no location to check), globs, `<placeholders>`,
+`$VARIABLE` and `~` paths, URLs, `../` paths, and anything git ignores
+(generated or build output). A path that ends a sentence (`see a/b.go.`) is not
+read as a path by docdiff's parser, so it is not checked either.
 
 `--json` carries a `revision` field: the commit this binary was built from, read
 from Go's VCS build stamps (suffixed `+dirty` when built over uncommitted

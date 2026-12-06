@@ -108,6 +108,17 @@ func (g *Git) WorkingTreeFiles() ([]string, error) {
 	return files, nil
 }
 
+// ListFiles returns every tracked file plus untracked, non-ignored ones. A file
+// deleted from the working tree but not yet from the index is still listed, so
+// callers that mean "on disk" must check.
+func (g *Git) ListFiles() ([]string, error) {
+	out, err := g.run("ls-files", "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	return splitNonEmpty(out), nil
+}
+
 // StagedFiles returns files staged in the index relative to HEAD.
 func (g *Git) StagedFiles() ([]string, error) {
 	out, err := g.run("diff", "--name-only", "--cached")

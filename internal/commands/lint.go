@@ -14,6 +14,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/StevenBock/docdiff/internal/docparse"
+	"github.com/StevenBock/docdiff/internal/git"
 	"github.com/StevenBock/docdiff/internal/language"
 	"github.com/StevenBock/docdiff/internal/scanner"
 )
@@ -70,6 +72,16 @@ Advisory (never affects the exit code):
                    removing it. Measured as a ratio because size alone says
                    nothing: a big doc over a big subsystem is in proportion.
                    Scoped links count only the lines they own
+  dead-ref         a doc's prose names a path that does not exist in the working
+                   tree — usually a renamed or deleted file. Checked on disk, so
+                   it covers files the scan excludes: renaming an excluded file
+                   puts no doc on review, and this is what notices. A path
+                   resolves if it exists from the repo root, under the doc's
+                   path prefix, relative to the doc, or as the tail of a real
+                   file (mcp/x.rs for src/mcp/x.rs). Skipped, to keep false
+                   positives near zero: fenced code, bare filenames, globs,
+                   <placeholders>, $VARS and ~ paths, URLs, ../ paths, and
+                   gitignored output
 
 --summary prints advisory findings as one count per rule instead of one line
 each. Problems are always listed in full. Use it where lint runs on every
@@ -110,8 +122,9 @@ func runLint(cmd *cobra.Command, args []string) error {
 			return info.Size(), true
 		}
 		findings = append(findings, docHeavyFindings(scanResult, maxPct, cfg.LintDocSourceRatioMinKB(), docSize, linkedSourceBytes(scanResult))...)
-		sortFindings(findings)
 	}
+	findings = append(findings, deadRefFindings(docPathCandidates(scanResult), workingTreeAlive(rootDir), gitIgnored(rootDir))...)
+	sortFindings(findings)
 
 	out := cmd.OutOrStdout()
 	problems := 0
@@ -140,6 +153,123 @@ func runLint(cmd *cobra.Command, args []string) error {
 		return ErrLintProblems
 	}
 	return nil
+}
+
+// docPathCandidates reads every doc the scan read for references and returns
+// the paths its prose names, resolved or not.
+func docPathCandidates(res *scanner.Result) map[string][]docparse.FileReference {
+	parser := docparse.New(nil, registry.AllExtensions())
+	out := make(map[string][]docparse.FileReference, len(res.DocRefs))
+	for doc := range res.DocRefs {
+		content, err := os.ReadFile(filepath.Join(rootDir, filepath.FromSlash(doc)))
+		if err != nil {
+			continue
+		}
+		out[doc] = parser.PathCandidates(content)
+	}
+	return out
+}
+
+// deadRefFindings reports doc references to paths that do not exist in the
+// working tree. It is the safety net for files the scan does not read: once a
+// path is excluded (tests, say), renaming it no longer puts the doc that names
+// it on review, so nothing else would notice the doc now points at nothing.
+// Existence is checked on disk, not against the scan, for exactly that reason.
+//
+// Advisory: the remedy is an edit to prose, and the parser's idea of "a path"
+// is a heuristic. A candidate is dropped when alive says it resolves, and the
+// survivors are dropped when git ignores them — a reference to generated or
+// build output (`target/`, `dist/`) is not dead just because nothing was built.
+func deadRefFindings(cands map[string][]docparse.FileReference, alive func(doc, ref string) bool, ignored func(paths []string) map[string]bool) []lintFinding {
+	type dead struct {
+		doc string
+		ref docparse.FileReference
+	}
+	var deads []dead
+	var paths []string
+	for doc, refs := range cands {
+		for _, ref := range refs {
+			if !alive(doc, ref.Path) {
+				deads = append(deads, dead{doc, ref})
+				paths = append(paths, ref.Path)
+			}
+		}
+	}
+	skip := map[string]bool{}
+	if ignored != nil && len(paths) > 0 {
+		skip = ignored(paths)
+	}
+	var out []lintFinding
+	for _, d := range deads {
+		if skip[d.ref.Path] {
+			continue
+		}
+		out = append(out, lintFinding{
+			Rule:     "dead-ref",
+			File:     d.ref.Path,
+			Line:     d.ref.Line,
+			Doc:      d.doc,
+			Advisory: true,
+			Message: fmt.Sprintf("%s:%d names %s, which does not exist in the working tree — renamed or deleted? Point it at the new path or drop it",
+				d.doc, d.ref.Line, d.ref.Path),
+		})
+	}
+	return out
+}
+
+// workingTreeAlive resolves a doc reference the way a reader would: as written
+// from the repo root, under the doc's declared path prefix (and its parents),
+// relative to the doc's own directory, or as the tail of a real path —
+// `mcp/screenshot.rs` in prose about one subsystem is a short name for
+// `src-tauri/src/mcp/screenshot.rs`, not a dead link. Tail matching uses every
+// tracked and untracked-unignored file that is present on disk.
+func workingTreeAlive(root string) func(doc, ref string) bool {
+	exists := func(rel string) bool {
+		_, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel)))
+		return err == nil
+	}
+	tails := map[string]bool{}
+	if files, err := git.New(root).ListFiles(); err == nil {
+		for _, f := range files {
+			if !exists(f) {
+				continue
+			}
+			for i := strings.IndexByte(f, '/'); i >= 0; {
+				tails[f[i+1:]] = true
+				next := strings.IndexByte(f[i+1:], '/')
+				if next < 0 {
+					break
+				}
+				i += next + 1
+			}
+		}
+	}
+	return func(doc, ref string) bool {
+		if exists(ref) || tails[ref] || exists(path.Join(path.Dir(doc), ref)) {
+			return true
+		}
+		for _, p := range docparse.PrefixChain(cfg.DocPathPrefix(doc)) {
+			if exists(p + ref) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// gitIgnored batches `git check-ignore`; outside a repo nothing is ignored.
+func gitIgnored(root string) func(paths []string) map[string]bool {
+	return func(paths []string) map[string]bool {
+		g := git.New(root)
+		if !g.IsRepo() {
+			return map[string]bool{}
+		}
+		ignored, err := g.CheckIgnore(paths)
+		if err != nil {
+			return map[string]bool{}
+		}
+		return ignored
+	}
 }
 
 // docHeavyFindings reports docs that are large relative to the source linked to
