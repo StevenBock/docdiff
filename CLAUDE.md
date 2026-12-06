@@ -72,11 +72,47 @@ and per file in `annotationOnlyDiffFiles` (`internal/commands/difffilter.go`).
 stale, so `report`/`graph` stay consistent with `check`.
 
 For the rare "code changed but the doc needs no edit" case, `ack` records a floor
-commit per doc in `.docdiff-acks.json` (repo root, committed); `effectiveBaseline`
-takes the newer of the doc's last commit and its floor. A missing/garbage-collected
-floor falls back to the doc's own commit, so it never hides real changes. To keep
+commit for the doc in the ack file (repo root, committed). Staleness is a **tree
+diff** from the baseline to HEAD (`ChangedFilesBetween` is `git diff base..HEAD`),
+and the baseline is chosen by **ancestry** (`IsAncestor`), never by dates.
+`effectiveBaseline` takes the doc's floor when the doc's last commit is its
+ancestor, else the doc's commit. A missing/garbage-collected floor falls back to
+the doc's own commit, so it never hides real changes.
+
+**Two ack-file formats** (`acks.go`). `.docdiff-acks.json` (legacy): one object,
+one floor per doc; two branches acking the same doc conflict in it, and the
+resolver drops one review. `.docdiff-acks.jsonl` (lines): one `{doc, commit,
+reason}` record per line, sorted, several floors per doc, merged by git's
+`merge=union` driver; duplicates and superseded lines are harmless on read, and
+a non-record line (conflict markers) is a parse error naming the line, never
+skipped. **docdiff never converts on its own**: reading supports both, writing
+keeps the format the repo uses (a repo with neither starts on lines), and only
+`docdiff acks migrate` converts (writes lines, deletes legacy, prints the
+`.gitattributes` line; with both files present it folds legacy in). Both files
+present is a hard error in every ack-reading command (`readsAcks` in `root.go`),
+because reading either alone silently drops the other's reviews. Why the care:
+the binary is installed machine-wide while other checkouts run older binaries
+against the same repo.
+
+**Several floors** (`baselineForDoc`). A linked change is reviewed when the doc's
+last commit or ANY reachable floor contains it. With exactly one floor the old
+`effectiveBaseline` answer is kept; in the **lines format only**, when that floor
+and the doc's commit are on different sides of a merge, both count. With several,
+`maximalCommits` drops anchors another anchor contains; if more than one remains,
+the baseline is `git.VirtualMerge` of them — a commit built with `merge-tree` +
+`commit-tree`, with the anchors as parents and fixed author/date, so the same set
+always gives the same unreferenced object. Diffing it against HEAD gives exactly
+the changes no anchor contains, in HEAD's line numbers, so scope narrowing,
+annotation-only filtering, `changes`, `check` and `report` all work on it
+unchanged; `<it>..HEAD` lists only commits no anchor reaches. A merge-tree
+conflict leaves markers in the tree, which can only over-report. **The legacy
+format keeps the old answer byte for byte**, including the case above where it is
+wrong (doc edited on one side, acked on the other): two binaries disagreeing
+about one repo would be worse. `ack` in the lines format appends and drops that
+doc's floors the new floor contains (`keepUnsupersededFloors`, resolved first so
+amended floors are judged by their carrier); unresolvable floors are kept. To keep
 the ack in the same commit as the code it reviews, `ack --amend` folds
-`.docdiff-acks.json` into HEAD — right when the ack accompanies that code, wrong
+the ack file into HEAD — right when the ack accompanies that code, wrong
 for acking a backlog of already-landed work, where amending an unrelated commit
 rewrites a sha other floors name. Because a commit cannot contain its own hash in
 the ack file, amended-away floors are re-anchored from the ack entry's committed
@@ -84,8 +120,16 @@ history when staleness is computed — by **content** (`reanchorFloor`), to the
 commit that **introduced** that floor for that doc: the oldest commit of the
 newest unbroken run of ack-file versions holding the entry, walked along the ack
 file's own history (`PathHistory`, whose parents are the previous commits that
-touched the file, so merges are followed rather than flattened). Two earlier
-answers were each wrong in one direction:
+touched the file, so merges are followed rather than flattened). It runs **per
+record** (a version "holds" a floor when any of the doc's records names it), and
+both file names are **one history** (each version is the union of both files):
+otherwise a floor amended away before `acks migrate` would re-anchor to the
+migration commit and hide every change between (`TestAcksMigrate_RoundTripKeepsVerdicts`).
+After a squash landing every branch sha is gone and each record re-anchors to
+the squash commit, which also contains branch changes made after the ack — the
+one known under-report, inherent to squashing. A committed record naming a sha
+that never existed re-anchors the same way, to the commit that added it: the
+two cases look identical. Two earlier answers were each wrong in one direction:
 
 - **A diff regex resolved BACKWARD.** It only sees the entry's *key* line, which
   is exactly what stays constant in the `{commit, reason}` form, so it walked
@@ -119,10 +163,11 @@ UNRESOLVED rather than printing a floor that silently did nothing.
 ### Commands
 
 - `check` - Show only docs affected by the current working tree / staged / `--files` set; exits non-zero when an affected doc needs updating (`--json`). Output is split into actionability sections — **Required** (the only one that gates the exit code), **Already updated**, **Ownership map changed** (annotation-only churn, non-gating), **Outstanding from HEAD** (docs the last commit put on review — committing empties the working tree, so without this the post-commit run goes quiet on exactly them; same set as `ack --required`, non-gating, JSON `outstanding_from_head`), and **Back-link hygiene** (`--no-backlinks` to hide it). For diff-backed modes it matches changed hunks against annotation scopes, so a change to one part of a central file only flags the docs that own that part; each scoped Required entry shows which lines hit the scope plus a short excerpt, so update-vs-ack is decidable from the output alone. The agent-focused command.
-- `explain <doc>` - One-shot staleness reasoning for a single doc: linked files, review anchor, ack floor, effective baseline, newest linked commit, and whether the working tree contributes — instead of running several `changes` invocations.
+- `explain <doc>` - One-shot staleness reasoning for a single doc: linked files, review anchor, ack floor, effective baseline, newest linked commit, and whether the working tree contributes — instead of running several `changes` invocations. With several floors it lists each one, whether it re-anchored or is unresolved, its reason, and what it covers (linked files changed by commits it reaches and the doc's commit does not; `git.FilesTouchedOnlyBy`), or that another anchor already contains it. Output for a doc with one floor is unchanged.
 - `report` - Show repo-wide stale/orphaned docs (supports `--json`, `--sarif`, `--ci`, `--no-backlinks`)
 - `changes <doc>` - Show code changes since the doc's last commit (`--ai`, `--working-tree`, `--staged`, `--hide-annotations` to drop annotation-only diff hunks)
-- `ack <doc>...` - Record a review floor for a doc whose code changed but text needed no edit (`--to <ref>`; writes `.docdiff-acks.json`). `--reason` records why the doc needed no edit alongside the floor; `.docdiff-acks.json` accepts both the original bare-sha form and `{commit, reason}`, and only writes the object form when a reason is given, so existing files are never rewritten. `--amend` folds the floor into the current HEAD commit so code and its ack live in one commit (per the commit-together rule). `ack --required` replays check's Required computation over HEAD's own diff (`ShowCommitHunks`, scope matching and annotation-only filtering included), intersects it with currently-stale docs, and acks that set in one command; composes with `--amend`.
+- `acks migrate` - The only path from `.docdiff-acks.json` to `.docdiff-acks.jsonl` (see Staleness model). Never call it implicitly from another command.
+- `ack <doc>...` - Record a review floor for a doc whose code changed but text needed no edit (`--to <ref>`; writes the repo's ack file in its own format). `--reason` records why the doc needed no edit alongside the floor; `.docdiff-acks.json` accepts both the original bare-sha form and `{commit, reason}`, and only writes the object form when a reason is given, so existing files are never rewritten. `--amend` folds the floor into the current HEAD commit so code and its ack live in one commit (per the commit-together rule). `ack --required` replays check's Required computation over HEAD's own diff (`ShowCommitHunks`, scope matching and annotation-only filtering included), intersects it with currently-stale docs, and acks that set in one command; composes with `--amend`.
 - `lint` - Annotation-map hygiene, independent of staleness (`--json`; `--summary` prints advisories as one count per rule and still lists every problem, for runs that happen on every change). Also reports `doc-heavy` (advisory) for a doc larger than `lint.doc_source_ratio_pct` percent of the source linked to it, off unless set (`docHeavyFindings`; `linkedSourceBytes` counts only the owned lines of a scoped link). Problems (non-zero exit): scope-to-eof-unbounded (a scoped annotation running to EOF with a region above it that owns real code — fix with `@doc -` on the last line to mark it deliberate, or earlier to narrow; a file whose only annotation is scoped is never reported), mixed-ownership (same doc linked whole-file + scoped in one file), fan-out (≥ `lint.fan_out_threshold` distinct whole-file links on one file, default 3), scope-drift (a doc using section markers — HTML comments of the form `@scope <name>` — whose markers don't match code annotation scopes, both directions; marker extraction in `scopeMarkers`, retained as `Result.DocScopeMarkers`; docs without markers are never checked, and section-granular staleness is deliberately NOT built). unlinked (a doc names neither the file, its directory, nor its bare filename, yet the file links to it — nothing routes a task from doc to code). Advisory (never gates): scope-covers-file (a scoped annotation whose whole file is its region, because nothing above owns code — `regionOwnsCodeAbove` in `scope.go` decides which of the two rules applies), plus dir-only and basename-only, the weaker back-link tiers, and dead-ref (a doc's prose names a path missing from the working tree; `deadRefFindings` in `lint.go`, candidates from `docparse.PathCandidates`). dead-ref checks the disk, never the scan set, because its job is the files the scan excludes: renaming an excluded file puts no doc on review. It resolves a reference from the repo root, the doc's prefix chain, the doc's directory, or as the tail of any `git ls-files` path present on disk, and drops gitignored survivors; `PathCandidates` skips fences, bare filenames, globs/placeholders/variables, URLs and `../`. It stays advisory by default and gates only when a repo sets `lint.dead_refs.gate` (`DeadRefsConfig` in `config.go`); docs matching `lint.dead_refs.dated_records` globs (`Config.IsDatedRecord`, doublestar) report as the advisory rule `dead-ref-record` instead, never gating and never dropped. Never flip the default: other repos must not start failing. Keep its false-positive rate near zero — a finding nobody can act on trains people to ignore the rule. Doc reference sets come from the scanner (`Result.DocRefs`), which reads every markdown doc under `docs_directory` PLUS every linked doc elsewhere (CLAUDE.md, README.md, ...); the weaker tiers come from `Result.DocWeakRefs`, where a *dir* mention means any ancestor of any path the doc names — naming a sibling file routes a reader to the directory just as well as naming the directory does.
 
 **Doc reference extraction** (`internal/docparse`) has two deliberately asymmetric readings of the same doc. `ParseIncludingCode` (→ `Result.DocRefs`, back-link coverage) counts paths inside fenced code blocks: `npx vitest run src/Foo.test.ts` really does route an agent to the file. `Parse` (→ `Result.UndocumentedRefs`) skips fences: a command example is not a claim that the doc owns that file. Both expand shell-style brace globs (`dir/{a,b}.go`), and both treat a path as a token via `isPathBoundary` rather than a regex context group — a context group consumes its delimiter, so `a/x.go a/y.go` sharing one space hid every second path.

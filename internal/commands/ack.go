@@ -35,7 +35,12 @@ Staleness is then measured from the newer of the doc's own last commit and this
 floor, so the doc stops being reported stale until its linked code changes again.
 
 The floor is an existing commit, so there is no chicken-and-egg: commit your
-code first, then run 'docdiff ack <doc>' and commit .docdiff-acks.json.
+code first, then run 'docdiff ack <doc>' and commit the ack file.
+
+The ack file is ` + acksLogFile + ` (one record per line, several floors per doc,
+merged by git with '` + gitattributesLine + `' in .gitattributes), or ` + legacyAcksFile + `
+in a repo that has not run 'docdiff acks migrate'. ack writes whichever the repo
+already uses. Never resolve a merge conflict in either by keeping one side.
 
 To keep code and its ack in ONE commit (per the commit-together rule), use
 --amend: commit your code, then 'docdiff ack <doc> --amend' folds the floor
@@ -55,7 +60,7 @@ indistinguishable from a rubber stamp when someone revisits it later.`,
 
 func init() {
 	ackCmd.Flags().StringVar(&ackTo, "to", "", "floor commit to ack at (HEAD, branch, or sha); default HEAD")
-	ackCmd.Flags().BoolVar(&ackAmend, "amend", false, "fold .docdiff-acks.json into the current HEAD commit (single-commit review)")
+	ackCmd.Flags().BoolVar(&ackAmend, "amend", false, "fold the ack file into the current HEAD commit (single-commit review)")
 	ackCmd.Flags().BoolVar(&ackRequired, "required", false, "ack the docs check would require for HEAD's own diff (no doc args)")
 	ackCmd.Flags().StringVar(&ackReason, "reason", "", "why the doc needed no edit; recorded alongside the floor commit")
 	rootCmd.AddCommand(ackCmd)
@@ -95,10 +100,18 @@ func runAck(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to resolve %q: %w", ref, err)
 	}
 
-	acks, err := loadAckEntries(rootDir)
+	acks, format, err := loadAckSet(rootDir)
 	if err != nil {
 		return fmt.Errorf("failed to load acks: %w", err)
 	}
+	// Keep whatever format the repo already uses: other checkouts may run an
+	// older docdiff that reads only the legacy file. A repo with no ack file
+	// yet starts in the mergeable format.
+	created := format == ackFormatNone
+	if created {
+		format = ackFormatLines
+	}
+	file := format.fileName()
 
 	out := cmd.OutOrStdout()
 	for _, doc := range args {
@@ -106,7 +119,12 @@ func runAck(cmd *cobra.Command, args []string) error {
 		if _, statErr := os.Stat(filepath.Join(rootDir, doc)); statErr != nil {
 			return fmt.Errorf("doc not found: %s", doc)
 		}
-		acks[doc] = ackEntry{Commit: sha, Reason: ackReason}
+		entry := ackEntry{Commit: sha, Reason: ackReason}
+		if format == ackFormatLegacy {
+			acks[doc] = []ackEntry{entry}
+		} else {
+			acks[doc] = append(keepUnsupersededFloors(g, doc, acks[doc], sha), entry)
+		}
 		suffix := ""
 		if ackReason != "" {
 			suffix = fmt.Sprintf(" — %s", ackReason)
@@ -117,19 +135,157 @@ func runAck(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "\nNo --reason recorded: in six months these are indistinguishable from a rubber stamp.\n")
 	}
 
-	if err := saveAcks(rootDir, acks); err != nil {
+	if err := saveAcks(rootDir, format, acks); err != nil {
 		return fmt.Errorf("failed to save acks: %w", err)
+	}
+	if created {
+		writeGitattributesHint(out, g)
 	}
 
 	sort.Strings(args)
 	if ackAmend {
-		if err := g.StageAndAmend(acksFile); err != nil {
-			return fmt.Errorf("failed to amend %s into HEAD: %w", acksFile, err)
+		if err := g.StageAndAmend(file); err != nil {
+			return fmt.Errorf("failed to amend %s into HEAD: %w", file, err)
 		}
-		fmt.Fprintf(out, "\nFolded %s into HEAD — code and its ack now share one commit.\n", acksFile)
+		fmt.Fprintf(out, "\nFolded %s into HEAD — code and its ack now share one commit.\n", file)
 		return nil
 	}
-	fmt.Fprintf(out, "\nCommit %s to share these acknowledgements.\n", acksFile)
+	fmt.Fprintf(out, "\nCommit %s to share these acknowledgements.\n", file)
+	return nil
+}
+
+// keepUnsupersededFloors drops the doc's floors that newFloor makes redundant —
+// those it contains — so the line file does not grow by one line per ack
+// forever. Each floor is resolved first, so a floor an amend rewrote is judged
+// by the commit that carries it now. A floor that cannot be resolved is kept:
+// it hides nothing, and deleting a record is the one thing the union merge
+// cannot be trusted to put right. If a merge brings a dropped line back it is
+// redundant again, never wrong.
+func keepUnsupersededFloors(g *git.Git, doc string, entries []ackEntry, newFloor string) []ackEntry {
+	var kept []ackEntry
+	for _, e := range entries {
+		f := resolveFloorState(g, doc, e)
+		if f.Reachable {
+			if anc, err := g.IsAncestor(f.Floor, newFloor); err == nil && anc {
+				continue
+			}
+		}
+		kept = append(kept, e)
+	}
+	return kept
+}
+
+func writeGitattributesHint(out io.Writer, g *git.Git) {
+	if attr, err := g.MergeAttribute(acksLogFile); err == nil && attr == "union" {
+		fmt.Fprintf(out, "\n.gitattributes already merges %s with merge=union.\n", acksLogFile)
+		return
+	}
+	fmt.Fprintf(out, "\nAdd this line to .gitattributes and commit it, so git merges acknowledgements from\n")
+	fmt.Fprintf(out, "two branches by itself instead of conflicting:\n\n    %s\n", gitattributesLine)
+}
+
+var acksCmd = &cobra.Command{
+	Use:   "acks",
+	Short: "Manage the acknowledgement file",
+}
+
+var acksMigrateCmd = &cobra.Command{
+	Use:   "migrate",
+	Short: "Convert " + legacyAcksFile + " to the mergeable " + acksLogFile,
+	Long: `Convert the acknowledgement file to the mergeable format.
+
+` + legacyAcksFile + ` is one JSON object with one floor per doc. When two branches ack
+the same doc, merging them conflicts in that file, and resolving it by keeping
+one side drops the other side's review.
+
+` + acksLogFile + ` holds one record per line and any number of floors per doc. With
+'` + gitattributesLine + `' in .gitattributes, git merges it by itself: both
+sides' records are kept, and a change counts as reviewed when any floor
+contains it.
+
+This command writes ` + acksLogFile + ` with every record from ` + legacyAcksFile + `, deletes
+` + legacyAcksFile + `, and prints the .gitattributes line to add. If both files exist
+(a branch that still writes the old file merged with one that migrated), it
+folds the old file's records into the new one. docdiff never migrates on its
+own: other checkouts may still run a docdiff that reads only the old file.`,
+	Args: cobra.NoArgs,
+	RunE: runAcksMigrate,
+}
+
+func init() {
+	acksCmd.AddCommand(acksMigrateCmd)
+	rootCmd.AddCommand(acksCmd)
+}
+
+func runAcksMigrate(cmd *cobra.Command, args []string) error {
+	out := cmd.OutOrStdout()
+	g := git.New(rootDir)
+	legacyPath := filepath.Join(rootDir, legacyAcksFile)
+	linesPath := filepath.Join(rootDir, acksLogFile)
+
+	format, err := detectAckFormat(rootDir)
+	both := err == errBothAckFiles
+	if err != nil && !both {
+		return err
+	}
+	if format == ackFormatLines {
+		fmt.Fprintf(out, "Already migrated: %s is in use.\n", acksLogFile)
+		writeGitattributesHint(out, g)
+		return nil
+	}
+
+	merged := ackSet{}
+	if both {
+		data, err := os.ReadFile(linesPath)
+		if err != nil {
+			return err
+		}
+		existing, err := parseAckLines(data)
+		if err != nil {
+			return err
+		}
+		merged.union(existing)
+	}
+	moved := 0
+	if format == ackFormatLegacy || both {
+		data, err := os.ReadFile(legacyPath)
+		if err != nil {
+			return err
+		}
+		legacy, err := parseLegacyAcks(data)
+		if err != nil {
+			return fmt.Errorf("%s: %w", legacyAcksFile, err)
+		}
+		for _, entries := range legacy {
+			moved += len(entries)
+		}
+		merged.union(legacy)
+	}
+
+	if err := saveAcks(rootDir, ackFormatLines, merged); err != nil {
+		return err
+	}
+	if format == ackFormatLegacy || both {
+		if err := os.Remove(legacyPath); err != nil {
+			return err
+		}
+	}
+
+	switch {
+	case both:
+		fmt.Fprintf(out, "Folded %d record(s) from %s into %s and deleted %s.\n", moved, legacyAcksFile, acksLogFile, legacyAcksFile)
+	case format == ackFormatLegacy:
+		fmt.Fprintf(out, "Moved %d record(s) from %s to %s and deleted %s.\n", moved, legacyAcksFile, acksLogFile, legacyAcksFile)
+	default:
+		fmt.Fprintf(out, "No acknowledgements yet: created an empty %s, which 'docdiff ack' will use from now on.\n", acksLogFile)
+	}
+	writeGitattributesHint(out, g)
+	fmt.Fprintf(out, "\nThen commit the change, for example:\n\n    git add %s .gitattributes", acksLogFile)
+	if format == ackFormatLegacy || both {
+		fmt.Fprintf(out, " %s", legacyAcksFile)
+	}
+	fmt.Fprintf(out, "\n    git commit -m \"Migrate docdiff acknowledgements to %s\"\n", acksLogFile)
+	fmt.Fprintf(out, "\nEvery docdiff that reads this repo must be new enough to read %s; an older one sees no acknowledgements.\n", acksLogFile)
 	return nil
 }
 

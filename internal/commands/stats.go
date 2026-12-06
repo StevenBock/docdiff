@@ -104,34 +104,53 @@ func runStats(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// ackCountsFromHistory replays .docdiff-acks.json across its git history and
-// counts, per doc, how many times its floor changed (first appearance counts).
+// ackCountsFromHistory replays the ack files across their git history and
+// counts, per doc, every floor that appears which the previous version did not
+// hold (first appearance counts). Both file names are one history, so a format
+// migration, which only moves records, counts nothing.
 func ackCountsFromHistory(g *git.Git) map[string]int {
 	counts := make(map[string]int)
-	history, err := g.FileHistory(acksFile)
+	history, err := g.FileHistory(acksFileNames...)
 	if err != nil {
 		return counts
 	}
-	prev := map[string]string{}
+	prev := ackSet{}
 	for _, sha := range history {
-		content, err := g.ShowFileAt(sha, acksFile)
-		if err != nil {
-			continue // file absent at this commit (e.g. deleted later)
+		cur := ackSet{}
+		found, broken := false, false
+		for _, name := range acksFileNames {
+			content, err := g.ShowFileAt(sha, name)
+			if err != nil {
+				continue // file absent at this commit (e.g. deleted later)
+			}
+			entries, err := parseAckFile(name, []byte(content))
+			if err != nil {
+				broken = true
+				continue
+			}
+			found = true
+			cur.union(entries)
 		}
-		entries, err := parseAckEntries([]byte(content))
-		if err != nil {
+		if !found || broken {
 			continue
 		}
-		cur := make(map[string]string, len(entries))
-		for doc, e := range entries {
-			cur[doc] = e.Commit
-		}
-		for doc, floor := range cur {
-			if prev[doc] != floor {
-				counts[doc]++
+		for doc, entries := range cur {
+			for _, e := range entries {
+				if !holdsFloor(prev[doc], e.Commit) {
+					counts[doc]++
+				}
 			}
 		}
 		prev = cur
 	}
 	return counts
+}
+
+func holdsFloor(entries []ackEntry, commit string) bool {
+	for _, e := range entries {
+		if e.Commit == commit {
+			return true
+		}
+	}
+	return false
 }

@@ -165,10 +165,10 @@ func (g *Git) LastCommit(path string) (string, error) {
 	return g.run("log", "-1", "--format=%h", "--", path)
 }
 
-// FileHistory returns the hashes of commits on HEAD touching path, oldest
-// first. Empty when the path has no history.
-func (g *Git) FileHistory(path string) ([]string, error) {
-	out, err := g.run("log", "--format=%H", "--reverse", "HEAD", "--", path)
+// FileHistory returns the hashes of commits on HEAD touching any of paths,
+// oldest first. Empty when the paths have no history.
+func (g *Git) FileHistory(paths ...string) ([]string, error) {
+	out, err := g.run(append([]string{"log", "--format=%H", "--reverse", "HEAD", "--"}, paths...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -188,11 +188,13 @@ type PathCommit struct {
 	Parents []string
 }
 
-// PathHistory returns the commits on HEAD touching path, newest first.
-func (g *Git) PathHistory(path string) ([]PathCommit, error) {
+// PathHistory returns the commits on HEAD touching any of paths, newest first.
+// Several paths make one history: a file renamed by a format migration keeps
+// its predecessor's commits as ancestors in the walk.
+func (g *Git) PathHistory(paths ...string) ([]PathCommit, error) {
 	// --parents is what rewrites %P to the simplified history; without it %P
 	// names the real parents, which mostly did not touch the path.
-	out, err := g.run("log", "--parents", "--format=%H %P", "HEAD", "--", path)
+	out, err := g.run(append([]string{"log", "--parents", "--format=%H %P", "HEAD", "--"}, paths...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +298,135 @@ func (g *Git) IsAncestor(a, b string) (bool, error) {
 		return false, fmt.Errorf("git merge-base --is-ancestor %s %s: %w: %s", a, b, err, stderr.String())
 	}
 	return true, nil
+}
+
+// FullHash resolves ref to its full commit hash.
+func (g *Git) FullHash(ref string) (string, error) {
+	return g.run("rev-parse", "--verify", "--quiet", ref+"^{commit}")
+}
+
+// VirtualMerge returns a commit whose tree is the merge of commits (two or
+// more, full hashes) and whose parents are exactly those commits. It stands in
+// for "everything any of these commits contains": diffing it against HEAD shows
+// only changes none of them contains, in HEAD's line numbers, and
+// `<it>..HEAD` lists only commits none of them reaches. Every existing caller of
+// a single baseline commit therefore works on it unchanged.
+//
+// The objects are written to the repository but nothing references them, so
+// `git gc` prunes them. Author, committer and date are fixed by the inputs,
+// so the same set of commits always yields the same hash and repeated runs add
+// nothing new. A merge conflict still yields a tree (with conflict markers in
+// the conflicted files), which can only make those files look changed — the
+// direction that over-reports.
+func (g *Git) VirtualMerge(commits []string) (string, error) {
+	if len(commits) < 2 {
+		return "", fmt.Errorf("virtual merge needs at least two commits, got %d", len(commits))
+	}
+	newest := int64(0)
+	for _, c := range commits {
+		out, err := g.run("log", "-1", "--format=%ct", c)
+		if err != nil {
+			return "", err
+		}
+		ts, err := strconv.ParseInt(out, 10, 64)
+		if err != nil {
+			return "", fmt.Errorf("bad commit time %q for %s", out, c)
+		}
+		if ts > newest {
+			newest = ts
+		}
+	}
+	date := fmt.Sprintf("@%d +0000", newest)
+
+	cur := commits[0]
+	for i := 1; i < len(commits); i++ {
+		tree, err := g.mergeTree(cur, commits[i])
+		if err != nil {
+			return "", err
+		}
+		args := []string{"commit-tree", "--no-gpg-sign", tree}
+		for _, p := range commits[:i+1] {
+			args = append(args, "-p", p)
+		}
+		args = append(args, "-m", "docdiff virtual review baseline")
+		cmd := exec.Command("git", args...)
+		cmd.Dir = g.workDir
+		cmd.Env = append(cmd.Environ(),
+			"GIT_AUTHOR_NAME=docdiff", "GIT_AUTHOR_EMAIL=docdiff@invalid", "GIT_AUTHOR_DATE="+date,
+			"GIT_COMMITTER_NAME=docdiff", "GIT_COMMITTER_EMAIL=docdiff@invalid", "GIT_COMMITTER_DATE="+date,
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			return "", fmt.Errorf("git commit-tree: %w: %s", err, stderr.String())
+		}
+		cur = strings.TrimSpace(stdout.String())
+	}
+	return cur, nil
+}
+
+// mergeTree writes the merge of a and b and returns its tree. Exit status 1
+// means the merge had conflicts; the first output line is still the tree.
+func (g *Git) mergeTree(a, b string) (string, error) {
+	cmd := exec.Command("git", "merge-tree", "--write-tree", "--no-messages", "--allow-unrelated-histories", a, b)
+	cmd.Dir = g.workDir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); !ok || exitErr.ExitCode() != 1 {
+			return "", fmt.Errorf("git merge-tree %s %s: %w: %s", a, b, err, stderr.String())
+		}
+	}
+	tree, _, _ := strings.Cut(stdout.String(), "\n")
+	tree = strings.TrimSpace(tree)
+	if tree == "" {
+		return "", fmt.Errorf("git merge-tree %s %s: no tree in output", a, b)
+	}
+	return tree, nil
+}
+
+// FilesTouchedOnlyBy returns the paths (filtered to files) changed by commits
+// reachable from tip but not from any of excluded — what tip contributes that
+// the excluded commits do not.
+func (g *Git) FilesTouchedOnlyBy(tip string, excluded []string, files []string) ([]string, int, error) {
+	args := []string{"log", "--format=%x00", "--name-only", tip}
+	for _, e := range excluded {
+		args = append(args, "^"+e)
+	}
+	args = append(args, "--")
+	args = append(args, files...)
+	out, err := g.run(args...)
+	if err != nil {
+		return nil, 0, err
+	}
+	seen := map[string]bool{}
+	var paths []string
+	commits := 0
+	for _, line := range splitNonEmpty(out) {
+		if line == "\x00" {
+			commits++
+			continue
+		}
+		if line != "" && !seen[line] {
+			seen[line] = true
+			paths = append(paths, line)
+		}
+	}
+	return paths, commits, nil
+}
+
+// MergeAttribute returns the value of the `merge` gitattribute for path
+// ("union", "unspecified", ...).
+func (g *Git) MergeAttribute(path string) (string, error) {
+	out, err := g.run("check-attr", "merge", "--", path)
+	if err != nil {
+		return "", err
+	}
+	if i := strings.LastIndex(out, ": "); i >= 0 {
+		return out[i+2:], nil
+	}
+	return out, nil
 }
 
 func (g *Git) CommitInfo(hash string) (string, error) {

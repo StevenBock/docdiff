@@ -71,7 +71,8 @@ in one commit keeps it fresh. There is no metadata file and nothing to sync.
 - ` + "`docdiff check`" + `      — Show ONLY docs affected by your current changes (--staged, --files, --json). Exits non-zero if an affected doc needs updating. Best command for focused agent work.
 - ` + "`docdiff report`" + `     — Full repo-wide stale/orphaned report (supports --json, --sarif, --ci)
 - ` + "`docdiff changes <doc>`" + ` — Show code changes since a doc was last committed (--ai, --working-tree, --staged)
-- ` + "`docdiff ack <doc>`" + `   — Mark a doc reviewed when its code changed but the doc needed NO edit (records a floor commit in .docdiff-acks.json; --to <ref>)
+- ` + "`docdiff ack <doc>`" + `   — Mark a doc reviewed when its code changed but the doc needed NO edit (records a floor commit in the ack file; --to <ref>, --reason, --amend)
+- ` + "`docdiff acks migrate`" + ` — Convert the old .docdiff-acks.json to the mergeable .docdiff-acks.jsonl (never done automatically)
 - ` + "`docdiff graph`" + `      — Output doc-to-file relationship graph (DOT or --mermaid)
 - ` + "`docdiff lint`" + `       — Annotation-map hygiene (--summary, --json). Problems exit non-zero; advisories include ` + "`dead-ref`" + `, a doc naming a path that no longer exists — the only signal for renamed files the scan excludes (it gates when ` + "`lint.dead_refs.gate`" + ` is set; ` + "`lint.dead_refs.dated_records`" + ` globs exempt dated records)
 - ` + "`docdiff onboard`" + `    — Print these instructions
@@ -84,6 +85,15 @@ docdiff reads ` + "`.docdiff.yaml`" + ` or ` + "`.docdiff.json`" + ` from the pr
 - ` + "`include/exclude`" + `   — Glob patterns for file scanning
 - ` + "`docs_directory`" + `    — Where documentation lives (default: ` + "`docs`" + `)
 - ` + "`ci.fail_on_stale`" + `  — Control exit code behavior in CI
+
+## The Ack File
+
+New repos record acks in ` + "`.docdiff-acks.jsonl`" + `, one record per line, any number per doc.
+Add ` + "`.docdiff-acks.jsonl merge=union`" + ` to .gitattributes: git then merges acks from two
+branches by itself, and a change counts as reviewed when any floor contains it.
+Never resolve a conflict in an ack file by keeping one side — that drops reviews.
+Older repos use ` + "`.docdiff-acks.json`" + ` (one floor per doc, conflicts on merge); docdiff keeps
+writing that format until someone runs ` + "`docdiff acks migrate`" + `.
 
 ## Supported Languages
 
@@ -117,7 +127,7 @@ This project uses docdiff to track documentation freshness. Source files contain
 - Run ` + "`docdiff changes <doc> --working-tree`" + ` to see exactly what changed (including uncommitted edits) in files linked to that doc.
 - Update the linked documentation to reflect your code changes.
 - Commit the code and doc TOGETHER in one commit. A doc is reviewed as of its own last commit, so sharing the commit with its linked code marks it fresh — no separate sync step and no second commit.
-- If you review a doc and it genuinely needs NO change, run ` + "`docdiff ack <doc>`" + ` after committing the code and commit ` + "`.docdiff-acks.json`" + `. This records a floor so the doc stops reporting stale until its linked code changes again.
+- If you review a doc and it genuinely needs NO change, run ` + "`docdiff ack <doc>`" + ` after committing the code and commit the ack file (` + "`.docdiff-acks.jsonl`" + `, or ` + "`.docdiff-acks.json`" + ` in repos not yet migrated). This records a floor so the doc stops reporting stale until its linked code changes again. Never resolve a merge conflict in the ack file by keeping one side.
 
 ### When adding new code:
 - Add ` + "`@doc`" + ` annotations linking to the relevant documentation file

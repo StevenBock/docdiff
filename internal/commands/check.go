@@ -118,8 +118,8 @@ func runCheck(cmd *cobra.Command, args []string) error {
 
 	acks, err := loadAcks(rootDir)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", acksFile, err)
-		acks = map[string]string{}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", ackFileLabel(rootDir), err)
+		acks = ackSet{}
 	}
 
 	// `gate: structural` docs invert Item-1 polarity and are evaluated in a
@@ -375,7 +375,7 @@ func partitionStale(g *git.Git, scanResult *scanner.Result, stale map[string]*re
 	return outstanding, unrelated
 }
 
-func changedFilesSinceBaseline(g *git.Git, doc string, files []string, source string, acks map[string]string, errOut io.Writer) []string {
+func changedFilesSinceBaseline(g *git.Git, doc string, files []string, source string, acks ackSet, errOut io.Writer) []string {
 	if source == "working tree" {
 		return files
 	}

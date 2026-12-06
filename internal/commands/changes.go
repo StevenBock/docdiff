@@ -64,8 +64,8 @@ func runChanges(cmd *cobra.Command, args []string) error {
 
 	acks, err := loadAcks(rootDir)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", acksFile, err)
-		acks = map[string]string{}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", ackFileLabel(rootDir), err)
+		acks = ackSet{}
 	}
 	baseline, err := baselineForDoc(g, doc, acks)
 	if err != nil {

@@ -20,6 +20,7 @@ docdiff links source files to docs via `@doc` comments and flags a doc as stale 
 - `--files <paths...>` scopes a check to an explicit file set; `--json` gives machine-readable output.
 - `docdiff report` is the repo-wide stale/orphan backlog — reach for it only when you want the full picture, not for routine changes.
 - Invoke the CLI directly — docdiff is a standalone binary, not an npm package (`npx docdiff` will not resolve).
+- The ack file (`.docdiff-acks.jsonl`, or `.docdiff-acks.json` in repos not yet migrated) is never hand-resolved by keeping one side of a merge conflict — that drops the other side's reviews. With `.docdiff-acks.jsonl merge=union` in `.gitattributes` git merges it without conflicts. `docdiff acks migrate` converts the old file; only run it when asked.
 
 ## Annotations
 

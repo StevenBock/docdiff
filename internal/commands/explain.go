@@ -4,7 +4,9 @@ package commands
 
 import (
 	"fmt"
+	"io"
 	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -55,8 +57,8 @@ func runExplain(cmd *cobra.Command, args []string) error {
 
 	acks, err := loadAcks(rootDir)
 	if err != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", acksFile, err)
-		acks = map[string]string{}
+		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: failed to load %s: %v\n", ackFileLabel(rootDir), err)
+		acks = ackSet{}
 	}
 	baselineInfo, err := baselineForDoc(g, doc, acks)
 	if err != nil {
@@ -74,6 +76,8 @@ func runExplain(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "  doc last commit: %s\n", info)
 	}
 	switch {
+	case len(baselineInfo.Floors) > 1:
+		writeFloors(out, g, files, baselineInfo)
 	case ackFloor == "":
 		fmt.Fprintln(out, "  ack floor:       none")
 	case baselineInfo.AckUnresolved:
@@ -93,17 +97,28 @@ func runExplain(cmd *cobra.Command, args []string) error {
 		}
 		// The floor says a human signed this off; the reason says why it was
 		// safe, which is the part that decays without a record.
-		if entries, err := loadAckEntries(rootDir); err == nil && entries[doc].Reason != "" {
-			fmt.Fprintf(out, "  ack reason:      %s\n", entries[doc].Reason)
+		if reason := baselineInfo.Floors[0].Reason; reason != "" {
+			fmt.Fprintf(out, "  ack reason:      %s\n", reason)
 		}
 	}
 	if baseline == "" {
 		fmt.Fprintln(out, "  effective:       none — cannot compute staleness (doc never committed, no ack)")
 		return nil
 	}
-	if baseline == ackFloor && baseline != docCommit {
+	switch {
+	case baselineInfo.VirtualErr != nil:
+		fmt.Fprintf(out, "  effective:       %s (could not merge %s: %v — using one of them, which can only over-report)\n",
+			baseline, strings.Join(baselineInfo.Anchors, ", "), baselineInfo.VirtualErr)
+	case len(baselineInfo.Anchors) > 1:
+		// Not a commit anyone made: a merge of the anchors, so a change counts as
+		// reviewed when any of them contains it.
+		fmt.Fprintf(out, "  effective:       %s (virtual merge of %s — a change counts as reviewed when any of them contains it)\n",
+			baseline, strings.Join(baselineInfo.Anchors, ", "))
+	case baseline == ackFloor && baseline != docCommit:
 		fmt.Fprintf(out, "  effective:       %s (from ack floor)\n", baseline)
-	} else {
+	case len(baselineInfo.Floors) > 1 && baseline != docCommit:
+		fmt.Fprintf(out, "  effective:       %s (from ack floor)\n", baseline)
+	default:
 		fmt.Fprintf(out, "  effective:       %s\n", baseline)
 	}
 
@@ -178,4 +193,54 @@ func runExplain(cmd *cobra.Command, args []string) error {
 		fmt.Fprintln(out, "Verdict: up to date — no linked code changed since the baseline.")
 	}
 	return nil
+}
+
+// writeFloors lists every floor of a doc that has several, and what each one
+// covers: the linked files changed by commits the floor reaches and the doc's
+// own last commit does not. A floor another anchor already contains says so,
+// since it no longer contributes anything.
+func writeFloors(out io.Writer, g *git.Git, files []string, b reviewBaseline) {
+	anchor := map[string]bool{}
+	for _, a := range b.Anchors {
+		anchor[a] = true
+	}
+	if len(b.Anchors) == 0 {
+		anchor[b.Effective] = true
+	}
+	var excluded []string
+	if b.DocCommit != "" {
+		excluded = []string{b.DocCommit}
+	}
+
+	fmt.Fprintf(out, "  ack floors:      %d recorded\n", len(b.Floors))
+	for _, f := range b.Floors {
+		switch {
+		case f.Unresolved || !f.Reachable:
+			fmt.Fprintf(out, "    UNRESOLVED %s — not reachable from HEAD and no commit records it; covers nothing\n", f.Recorded)
+		default:
+			info, _ := g.CommitInfo(f.Floor)
+			note := ""
+			if f.Reanchored {
+				note = fmt.Sprintf(" (re-anchored; recorded floor %s was rewritten by an amend or squash)", f.Recorded)
+			}
+			fmt.Fprintf(out, "    %s%s\n", info, note)
+			if !anchor[f.Floor] {
+				fmt.Fprintln(out, "      covers:      nothing new — another floor or the doc's own commit already contains it")
+			} else {
+				covered, commits, err := g.FilesTouchedOnlyBy(f.Floor, excluded, files)
+				switch {
+				case err != nil:
+					fmt.Fprintf(out, "      covers:      unknown (%v)\n", err)
+				case len(covered) == 0:
+					fmt.Fprintln(out, "      covers:      no linked change beyond the doc's own commit")
+				default:
+					sort.Strings(covered)
+					fmt.Fprintf(out, "      covers:      %d commit(s) to %s\n", commits, strings.Join(covered, ", "))
+				}
+			}
+		}
+		if f.Reason != "" {
+			fmt.Fprintf(out, "      reason:      %s\n", f.Reason)
+		}
+	}
 }

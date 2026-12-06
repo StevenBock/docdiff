@@ -43,8 +43,22 @@ Example: a comment containing "@doc docs/API.md"`,
 
 		registry = language.DefaultRegistry()
 
+		// Both ack files present means some reviews live in each. Reading
+		// either alone would drop the other's silently, so refuse until
+		// `acks migrate` folds them together.
+		if readsAcks[cmd.Name()] && cmd.Parent() != nil && cmd.Parent().Parent() == nil {
+			if _, err := detectAckFormat(rootDir); err == errBothAckFiles {
+				return err
+			}
+		}
+
 		return nil
 	},
+}
+
+var readsAcks = map[string]bool{
+	"ack": true, "changes": true, "check": true, "explain": true,
+	"graph": true, "report": true, "stats": true,
 }
 
 func init() {

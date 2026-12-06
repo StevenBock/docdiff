@@ -382,9 +382,13 @@ func TestLint_DocSourceRatioIsOptInAndAdvisory(t *testing.T) {
 func TestAckEntry_BothFormsRoundTrip(t *testing.T) {
 	raw := []byte(`{"docs/A.md":"abc123","docs/B.md":{"commit":"def456","reason":"rename-only"}}`)
 
-	entries, err := parseAckEntries(raw)
+	set, err := parseLegacyAcks(raw)
 	if err != nil {
 		t.Fatalf("mixed bare and object forms must parse: %v", err)
+	}
+	entries := map[string]ackEntry{}
+	for doc, e := range set {
+		entries[doc] = e[0]
 	}
 	if got := entries["docs/A.md"]; got.Commit != "abc123" || got.Reason != "" {
 		t.Errorf("bare sha = %+v, want commit abc123 and no reason", got)
@@ -406,7 +410,7 @@ func TestAckEntry_BothFormsRoundTrip(t *testing.T) {
 }
 
 func TestAckEntry_GarbageStillErrors(t *testing.T) {
-	if _, err := parseAckEntries([]byte(`{"docs/A.md":42}`)); err == nil {
+	if _, err := parseLegacyAcks([]byte(`{"docs/A.md":42}`)); err == nil {
 		t.Error("a non-string, non-object entry should be a parse error, not silently dropped")
 	}
 }

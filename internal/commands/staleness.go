@@ -5,6 +5,8 @@ package commands
 import (
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/StevenBock/docdiff/internal/git"
@@ -13,7 +15,9 @@ import (
 )
 
 type reviewBaseline struct {
-	DocCommit     string
+	DocCommit string
+	// The Ack* fields describe the doc's floor when it has exactly one — the
+	// only case a legacy ack file can hold. Floors has every floor.
 	AckRecorded   string
 	AckFloor      string
 	AckReanchored bool
@@ -22,14 +26,34 @@ type reviewBaseline struct {
 	// doc's own commit), but silently: the doc reappears as needing review with
 	// no hint that its ack failed to resolve rather than simply being old.
 	AckUnresolved bool
-	Effective     string
+	Floors        []floorState
+	// Anchors are the commits Effective stands for when there is more than
+	// one: no anchor is an ancestor of another, so Effective is their virtual
+	// merge (git.VirtualMerge). Empty when Effective is a single real commit.
+	Anchors []string
+	// VirtualErr is set when the virtual merge could not be built; Effective
+	// then falls back to one anchor, which can only over-report.
+	VirtualErr error
+	Effective  string
+}
+
+// floorState is one recorded floor as resolved against the current history.
+type floorState struct {
+	Recorded   string
+	Reason     string
+	Floor      string
+	Reanchored bool
+	Unresolved bool
+	// Reachable is true when Floor is an ancestor of HEAD. Only a reachable
+	// floor can cover a change; any other floor hides nothing.
+	Reachable bool
 }
 
 // computeStaleDocs returns docs whose linked files changed (in committed
 // history) since the doc itself was last committed. Each doc's own last commit
 // is the "reviewed" anchor — editing code and doc together in one commit makes
-// them share that anchor, so nothing is stale. An `ack` floor (.docdiff-acks.json)
-// can move the anchor forward for docs reviewed without an edit. Warnings go to
+// them share that anchor, so nothing is stale. `ack` floors (the ack file) can
+// move the anchor forward for docs reviewed without an edit. Warnings go to
 // errOut.
 func computeStaleDocs(g *git.Git, res *scanner.Result, errOut io.Writer) map[string]*report.StaleDoc {
 	filesByDoc := res.FilesByDoc
@@ -37,8 +61,8 @@ func computeStaleDocs(g *git.Git, res *scanner.Result, errOut io.Writer) map[str
 
 	acks, err := loadAcks(rootDir)
 	if err != nil {
-		fmt.Fprintf(errOut, "Warning: failed to load %s: %v\n", acksFile, err)
-		acks = map[string]string{}
+		fmt.Fprintf(errOut, "Warning: failed to load %s: %v\n", ackFileLabel(rootDir), err)
+		acks = ackSet{}
 	}
 
 	structural := map[string]bool{}
@@ -167,28 +191,160 @@ func dropAnnotationOnlyChanges(g *git.Git, from, to string, changed []string) []
 	return kept
 }
 
-func baselineForDoc(g *git.Git, doc string, acks map[string]string) (reviewBaseline, error) {
+// baselineForDoc finds the doc's review baseline. A linked change counts as
+// reviewed when the doc's own last commit or ANY of its reachable floors
+// contains it. With one anchor that is a plain commit, as it always was; with
+// several that are not ancestors of one another (two branches each reviewed
+// their own changes, then merged) it is their virtual merge, so diffing it
+// against HEAD shows exactly the changes no anchor contains.
+func baselineForDoc(g *git.Git, doc string, acks ackSet) (reviewBaseline, error) {
 	docCommit, err := g.LastCommit(doc)
 	if err != nil {
 		return reviewBaseline{}, err
 	}
 
-	recorded := acks[doc]
-	ackFloor, reanchored := resolveAckFloor(g, doc, recorded)
-	unresolved := false
-	if recorded != "" && !reanchored {
-		if reachable, err := g.IsAncestor(recorded, "HEAD"); err == nil && !reachable {
-			unresolved = true
+	b := reviewBaseline{DocCommit: docCommit}
+	for _, e := range acks[doc] {
+		b.Floors = append(b.Floors, resolveFloorState(g, doc, e))
+	}
+
+	if len(b.Floors) <= 1 {
+		var f floorState
+		if len(b.Floors) == 1 {
+			f = b.Floors[0]
+		}
+		b.AckRecorded, b.AckFloor = f.Recorded, f.Floor
+		b.AckReanchored, b.AckUnresolved = f.Reanchored, f.Unresolved
+		b.Effective = effectiveBaseline(g, docCommit, f.Floor)
+		// effectiveBaseline keeps the doc's commit when the floor is not its
+		// descendant. That is right when the floor is older, and wrong when the
+		// two sit on different sides of a merge: then each covers changes the
+		// other does not. A repo still on the legacy file keeps the old answer
+		// byte for byte — other checkouts run older binaries against it, and
+		// two binaries disagreeing about one repo is worse than either answer.
+		if f.Reachable && docCommit != "" && b.Effective == docCommit && !usesLegacyAcks() {
+			if older, err := g.IsAncestor(f.Floor, docCommit); err == nil && !older {
+				b.setVirtual(g, []string{docCommit, f.Floor})
+			}
+		}
+		return b, nil
+	}
+
+	anchors := []string{}
+	if docCommit != "" {
+		anchors = append(anchors, docCommit)
+	}
+	for _, f := range b.Floors {
+		if f.Reachable {
+			anchors = append(anchors, f.Floor)
 		}
 	}
-	return reviewBaseline{
-		DocCommit:     docCommit,
-		AckRecorded:   recorded,
-		AckFloor:      ackFloor,
-		AckReanchored: reanchored,
-		AckUnresolved: unresolved,
-		Effective:     effectiveBaseline(g, docCommit, ackFloor),
-	}, nil
+	anchors = maximalCommits(g, anchors)
+	switch len(anchors) {
+	case 0:
+		b.Effective = docCommit
+	case 1:
+		b.Effective = anchors[0]
+	default:
+		b.setVirtual(g, anchors)
+	}
+	return b, nil
+}
+
+func usesLegacyAcks() bool {
+	format, err := detectAckFormat(rootDir)
+	return err == nil && format == ackFormatLegacy
+}
+
+func resolveFloorState(g *git.Git, doc string, e ackEntry) floorState {
+	floor, reanchored := resolveAckFloor(g, doc, e.Commit)
+	f := floorState{Recorded: e.Commit, Reason: e.Reason, Floor: floor, Reanchored: reanchored}
+	if !reanchored {
+		if reachable, err := g.IsAncestor(e.Commit, "HEAD"); err == nil && !reachable {
+			f.Unresolved = true
+		}
+	}
+	if reachable, err := g.IsAncestor(floor, "HEAD"); err == nil && reachable {
+		f.Reachable = true
+	}
+	return f
+}
+
+// maximalCommits drops every commit that is an ancestor of (or the same as)
+// another in the list, keeping the first spelling of each. What remains are the
+// commits none of the others contains.
+func maximalCommits(g *git.Git, commits []string) []string {
+	type c struct{ short, full string }
+	var uniq []c
+	seen := map[string]bool{}
+	for _, s := range commits {
+		full, err := g.FullHash(s)
+		if err != nil || full == "" {
+			continue
+		}
+		if !seen[full] {
+			seen[full] = true
+			uniq = append(uniq, c{s, full})
+		}
+	}
+	var out []string
+	for i, a := range uniq {
+		covered := false
+		for j, other := range uniq {
+			if i == j {
+				continue
+			}
+			if anc, err := g.IsAncestor(a.full, other.full); err == nil && anc {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			out = append(out, a.short)
+		}
+	}
+	return out
+}
+
+var (
+	virtualMu   sync.Mutex
+	virtualMemo = map[string]string{}
+)
+
+// setVirtual makes Effective the virtual merge of anchors. On failure it falls
+// back to the first anchor — a real commit that contains less than the merge,
+// so the doc can only look more stale than it is.
+func (b *reviewBaseline) setVirtual(g *git.Git, anchors []string) {
+	b.Anchors = anchors
+	var fulls []string
+	for _, a := range anchors {
+		full, err := g.FullHash(a)
+		if err != nil {
+			b.VirtualErr, b.Effective = err, anchors[0]
+			return
+		}
+		fulls = append(fulls, full)
+	}
+	sort.Strings(fulls) // the same set must give the same commit
+	key := rootDir + "\x00" + strings.Join(fulls, " ")
+
+	virtualMu.Lock()
+	defer virtualMu.Unlock()
+	if v, ok := virtualMemo[key]; ok {
+		b.Effective = v
+		return
+	}
+	full, err := g.VirtualMerge(fulls)
+	if err != nil {
+		b.VirtualErr, b.Effective = err, anchors[0]
+		return
+	}
+	short, err := g.ResolveShort(full)
+	if err != nil {
+		short = full
+	}
+	virtualMemo[key] = short
+	b.Effective = short
 }
 
 func resolveAckFloor(g *git.Git, doc, recorded string) (string, bool) {
@@ -239,8 +395,12 @@ func reanchorFloor(g *git.Git, doc, recorded string) string {
 		return ""
 	}
 	holds := func(sha string) bool {
-		e, ok := h.entries[sha][doc]
-		return ok && e.Commit == recorded
+		for _, e := range h.entries[sha][doc] {
+			if e.Commit == recorded {
+				return true
+			}
+		}
+		return false
 	}
 
 	carrier := ""
@@ -286,14 +446,17 @@ func reanchorFloor(g *git.Git, doc, recorded string) string {
 	return short
 }
 
-// ackHistory is the committed ack file as it stood at every commit that touched
-// it. A commit where the file is absent has an empty entry set: it records
-// nothing. A commit where it does not parse is `unreadable`, which is different
-// — its contents are unknown, not empty.
+// ackHistory is the committed ack records as they stood at every commit that
+// touched either ack file. Both files are one history: at a migration commit
+// the new file holds what the old one held a commit earlier, so a floor
+// introduced before the migration still re-anchors to the commit that
+// introduced it, not to the migration. A commit where both files are absent
+// has an empty entry set: it records nothing. A commit where one does not parse
+// is `unreadable`, which is different — its contents are unknown, not empty.
 type ackHistory struct {
 	commits    []git.PathCommit // newest first
 	parents    map[string][]string
-	entries    map[string]map[string]ackEntry
+	entries    map[string]ackSet
 	unreadable map[string]bool
 }
 
@@ -318,7 +481,7 @@ func loadAckHistory(g *git.Git) *ackHistory {
 		return ackHistoryMemo
 	}
 
-	commits, err := g.PathHistory(acksFile)
+	commits, err := g.PathHistory(acksFileNames...)
 	if err != nil || len(commits) == 0 {
 		return nil
 	}
@@ -326,28 +489,38 @@ func loadAckHistory(g *git.Git) *ackHistory {
 	for i, c := range commits {
 		refs[i] = c.Hash
 	}
-	versions, err := g.ShowFileAtEach(refs, acksFile)
-	if err != nil {
-		return nil
+	versionsByFile := make(map[string][]git.FileVersion, len(acksFileNames))
+	for _, name := range acksFileNames {
+		versions, err := g.ShowFileAtEach(refs, name)
+		if err != nil {
+			return nil
+		}
+		versionsByFile[name] = versions
 	}
 
 	h := &ackHistory{
 		commits:    commits,
 		parents:    make(map[string][]string, len(commits)),
-		entries:    make(map[string]map[string]ackEntry, len(commits)),
+		entries:    make(map[string]ackSet, len(commits)),
 		unreadable: map[string]bool{},
 	}
 	for i, c := range commits {
 		h.parents[c.Hash] = c.Parents
-		if !versions[i].Exists {
-			continue
+		for _, name := range acksFileNames {
+			v := versionsByFile[name][i]
+			if !v.Exists {
+				continue
+			}
+			entries, err := parseAckFile(name, []byte(v.Content))
+			if err != nil {
+				h.unreadable[c.Hash] = true
+				continue
+			}
+			if h.entries[c.Hash] == nil {
+				h.entries[c.Hash] = ackSet{}
+			}
+			h.entries[c.Hash].union(entries)
 		}
-		entries, err := parseAckEntries([]byte(versions[i].Content))
-		if err != nil {
-			h.unreadable[c.Hash] = true
-			continue
-		}
-		h.entries[c.Hash] = entries
 	}
 
 	ackHistoryHead, ackHistoryMemo = head, h

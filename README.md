@@ -146,25 +146,68 @@ this is the command you read to decide what to edit.
 
 Mark a doc reviewed when its linked code changed but the doc needed **no** edit.
 Normally you mark a doc reviewed by editing it in the same commit as its code;
-when there's nothing to edit, `ack` records a floor commit (default HEAD) in
-`.docdiff-acks.json` instead. Staleness is measured from the newer of the doc's
-own last commit and this floor, so the doc stops reporting stale until its code
-changes again. The floor is an existing commit, so there's no chicken-and-egg —
-commit the code, run `ack`, and commit `.docdiff-acks.json`.
+when there's nothing to edit, `ack` records a floor commit (default HEAD) in the
+ack file instead. A linked change counts as reviewed when the doc's own last
+commit or one of its floors contains it, so the doc stops reporting stale until
+its code changes again. The floor is an existing commit, so there's no
+chicken-and-egg — commit the code, run `ack`, and commit the ack file.
+
+**The ack file, and why there are two.** A new repo gets `.docdiff-acks.jsonl`:
+one record per line, and a doc may have several floors.
+
+```jsonl
+{"doc":"docs/API.md","commit":"3f2a91c","reason":"handler rename only"}
+{"doc":"docs/API.md","commit":"b07d4e2","reason":"extra.go: logging only"}
+{"doc":"docs/GUIDE.md","commit":"3f2a91c"}
+```
+
+Add this line to `.gitattributes` so git merges the file by itself:
+
+```
+.docdiff-acks.jsonl merge=union
+```
+
+Then two branches that each ack docs (even the same doc) merge with no conflict
+and no lost review: both records are kept, and after the merge a doc is fresh
+exactly when every linked change on both sides is contained in some floor or in
+the doc's own commit. When the floors sit on different lines of history,
+docdiff diffs HEAD against their merge (a commit it builds with
+`git merge-tree` and never references, so `git gc` removes it). Duplicate lines
+and floors another floor contains are harmless; the next `ack` of that doc
+drops the floors its new floor contains. Never resolve this file by keeping one
+side — that drops the other side's reviews.
+
+Older repos have `.docdiff-acks.json`: one JSON object, one floor per doc. Two
+branches that ack the same doc conflict in it. docdiff still reads it and keeps
+writing it, so older docdiff binaries in other checkouts keep working; nothing
+converts it on its own. Convert it with `docdiff acks migrate`, which writes
+`.docdiff-acks.jsonl`, deletes `.docdiff-acks.json`, and prints the
+`.gitattributes` line. Every docdiff that reads the repo must then be new enough
+to read `.docdiff-acks.jsonl` (an older one sees no acknowledgements and reports
+those docs stale). If both files exist, every command that reads acks stops
+with an error until `docdiff acks migrate` folds the old file into the new one.
 
 **When to use `--amend`, and when not to.** Use it when the ack accompanies the
 code it reviews — you are about to land a change and want its ack in the same
 commit, per the commit-together rule. Do **not** reach for it when acking code
 that already landed: there is nothing to fold the ack into but an unrelated
 commit, and rewriting that commit's sha invalidates every floor recorded against
-it. For an already-landed backlog, run `ack` and commit `.docdiff-acks.json` on
-its own.
+it. For an already-landed backlog, run `ack` and commit the ack file on its own.
+
+A floor whose commit an amend or a squash landing rewrote is re-anchored to the
+commit that introduced that record. After a squash landing that is the squash
+commit, which also contains any branch change made *after* the ack — so a branch
+that changes linked code again after acking must ack again before it lands.
 
 Use `--reason` to record *why* the doc needed no edit. An ack asserts "I read
 this and it is still true"; without a reason a bulk ack is indistinguishable
 from a rubber stamp later. `.docdiff-acks.json` accepts both the original
 `{doc: sha}` form and `{doc: {commit, reason}}`, and only writes the object form
 when a reason is given — existing files are never rewritten.
+
+```bash
+docdiff acks migrate     # .docdiff-acks.json -> .docdiff-acks.jsonl (explicit, one time)
+```
 
 ```bash
 docdiff ack <doc>... [--to <ref>] [--amend] [--reason "..."]
@@ -174,7 +217,7 @@ docdiff ack --required [--amend] [--reason "..."]
 | Flag | Description |
 |------|-------------|
 | `--to <ref>` | Floor commit to ack at (HEAD, branch, or sha); default HEAD |
-| `--amend` | Fold `.docdiff-acks.json` into the current HEAD commit |
+| `--amend` | Fold the ack file into the current HEAD commit |
 | `--required` | Ack exactly the docs `check` would have flagged as Required for HEAD's own diff (and that are still stale) — "I reviewed everything my last commit affected" in one command |
 | `--reason` | Why the doc needed no edit; recorded next to the floor commit and shown by `docdiff explain` |
 
@@ -528,7 +571,7 @@ docdiff changes docs/API.md --ai | pbcopy
 git add src/ docs/API.md && git commit -m "Update handler and its docs"
 
 # If the doc needed NO change, ack it instead of editing it
-docdiff ack docs/API.md && git add .docdiff-acks.json && git commit -m "Ack API.md"
+docdiff ack docs/API.md && git add .docdiff-acks.jsonl && git commit -m "Ack API.md"
 
 # Verify everything is current
 docdiff report

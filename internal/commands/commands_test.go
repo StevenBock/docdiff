@@ -194,8 +194,51 @@ func Handler() { /* changed */ }
 	}
 }
 
+// ackFormats runs a test once against each ack file format: legacy (seeded as
+// an empty, uncommitted .docdiff-acks.json so `ack` keeps writing it) and the
+// line format a fresh repo starts with.
+func ackFormats(t *testing.T, run func(t *testing.T, legacy bool)) {
+	for _, legacy := range []bool{true, false} {
+		name := "lines"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) { run(t, legacy) })
+	}
+}
+
+func seedAckFormat(t *testing.T, dir string, legacy bool) string {
+	t.Helper()
+	if !legacy {
+		return acksLogFile
+	}
+	if err := os.WriteFile(filepath.Join(dir, legacyAcksFile), []byte("{}\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return legacyAcksFile
+}
+
+// onlyFloor returns the doc's single recorded floor, failing when it has
+// several: these tests assert on the one floor the last ack left behind.
+func onlyFloor(t *testing.T, dir, doc string) ackEntry {
+	t.Helper()
+	acks, err := loadAcks(dir)
+	if err != nil {
+		t.Fatalf("loadAcks: %v", err)
+	}
+	if len(acks[doc]) != 1 {
+		t.Fatalf("want exactly one floor for %s, got %+v", doc, acks[doc])
+	}
+	return acks[doc][0]
+}
+
 func TestAck_SuppressesStale(t *testing.T) {
+	ackFormats(t, testAckSuppressesStale)
+}
+
+func testAckSuppressesStale(t *testing.T, legacy bool) {
 	dir := setupTestProject(t)
+	ackFile := seedAckFormat(t, dir, legacy)
 
 	// Change only the code linked to docs/API.md, in its own commit → stale.
 	os.WriteFile(filepath.Join(dir, "src", "handler.go"), []byte(`package main
@@ -223,8 +266,11 @@ func Handler() { /* changed, but the doc is still accurate */ }
 	if err := ackCmd.RunE(ackCmd, []string{"docs/API.md"}); err != nil {
 		t.Fatalf("ack failed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, ".docdiff-acks.json")); err != nil {
-		t.Errorf("ack should write .docdiff-acks.json: %v", err)
+	if _, err := os.Stat(filepath.Join(dir, ackFile)); err != nil {
+		t.Errorf("ack should write %s: %v", ackFile, err)
+	}
+	if format, err := detectAckFormat(dir); err != nil || format.fileName() != ackFile {
+		t.Errorf("ack must keep the repo's format %s, got %v (%v)", ackFile, format, err)
 	}
 
 	// Report is now clean without touching the doc.
@@ -250,7 +296,12 @@ func Handler() { /* changed again, now the doc really is behind */ }
 }
 
 func TestAckAmend_ReanchorsAfterRewrite(t *testing.T) {
+	ackFormats(t, testAckAmendReanchorsAfterRewrite)
+}
+
+func testAckAmendReanchorsAfterRewrite(t *testing.T, legacy bool) {
 	dir := setupTestProject(t)
+	seedAckFormat(t, dir, legacy)
 
 	os.WriteFile(filepath.Join(dir, "src", "handler.go"), []byte(`package main
 
@@ -1398,7 +1449,12 @@ func Beta() { betaProbe() }
 // floor BACKWARD, which can only under-report freshness. `ack --amend` then
 // never converged for any doc carrying a reason.
 func TestAckAmend_ReanchorsWithReason(t *testing.T) {
+	ackFormats(t, testAckAmendReanchorsWithReason)
+}
+
+func testAckAmendReanchorsWithReason(t *testing.T, legacy bool) {
 	dir := setupTestProject(t)
+	seedAckFormat(t, dir, legacy)
 
 	// First ack, with a reason, so the entry is written in object form.
 	os.WriteFile(filepath.Join(dir, "src", "handler.go"), []byte(`package main
@@ -1435,11 +1491,7 @@ func Handler() { second() }
 
 	head := runGit(t, dir, "rev-parse", "--short", "HEAD")
 
-	acks, err := loadAcks(dir)
-	if err != nil {
-		t.Fatalf("loadAcks: %v", err)
-	}
-	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", acks["docs/API.md"])
+	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", onlyFloor(t, dir, "docs/API.md").Commit)
 	if !reanchored {
 		t.Fatalf("amend rewrote the recorded sha, so the floor must re-anchor; got floor=%s", floor)
 	}
@@ -1505,7 +1557,12 @@ func staleReport(t *testing.T) string {
 // API.md's floor up to that commit and hid the handler change made in between.
 // Found on a real repo, where one unrelated ack flipped two stale docs to fresh.
 func TestAckAmend_UnrelatedAckDoesNotMoveAnotherDocsFloor(t *testing.T) {
+	ackFormats(t, testUnrelatedAckDoesNotMoveFloor)
+}
+
+func testUnrelatedAckDoesNotMoveFloor(t *testing.T, legacy bool) {
 	dir := setupTestProject(t)
+	seedAckFormat(t, dir, legacy)
 	writeGuide(t, dir, "")
 	commitAll(t, dir, "Add guide code")
 	initTestEnv(t, dir)
@@ -1527,11 +1584,7 @@ func TestAckAmend_UnrelatedAckDoesNotMoveAnotherDocsFloor(t *testing.T) {
 	commitAll(t, dir, "Change guide")
 	ackAmendDoc(t, "docs/GUIDE.md", "reviewed the guide change")
 
-	acks, err := loadAcks(dir)
-	if err != nil {
-		t.Fatalf("loadAcks: %v", err)
-	}
-	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", acks["docs/API.md"])
+	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", onlyFloor(t, dir, "docs/API.md").Commit)
 	if !reanchored {
 		t.Fatalf("API.md's recorded sha was amended away, so it must re-anchor; got floor=%s", floor)
 	}
@@ -1553,19 +1606,24 @@ func TestAckAmend_UnrelatedAckDoesNotMoveAnotherDocsFloor(t *testing.T) {
 // so the walk continues through it instead of stopping at it. Stopping would
 // anchor on the newer side of the gap and call the changes inside it reviewed.
 func TestReanchor_WalksThroughAnUnreadableAckFile(t *testing.T) {
+	ackFormats(t, testReanchorWalksThroughUnreadable)
+}
+
+func testReanchorWalksThroughUnreadable(t *testing.T, legacy bool) {
 	dir := setupTestProject(t)
+	ackFile := seedAckFormat(t, dir, legacy)
 	initTestEnv(t, dir)
 
 	writeHandler(t, dir, "first()")
 	commitAll(t, dir, "Change handler once")
 	ackAmendDoc(t, "docs/API.md", "reviewed the first change")
 	apiAck := runGit(t, dir, "rev-parse", "--short", "HEAD")
-	valid, err := os.ReadFile(filepath.Join(dir, ".docdiff-acks.json"))
+	valid, err := os.ReadFile(filepath.Join(dir, ackFile))
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, ".docdiff-acks.json"), []byte("{ not json"), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ackFile), []byte("{ not json"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	writeHandler(t, dir, "second()")
@@ -1573,16 +1631,12 @@ func TestReanchor_WalksThroughAnUnreadableAckFile(t *testing.T) {
 
 	// Restored with one extra trailing newline, so the commit touches the file
 	// while leaving API.md's entry exactly as recorded.
-	if err := os.WriteFile(filepath.Join(dir, ".docdiff-acks.json"), append(valid, '\n'), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ackFile), append(valid, '\n'), 0644); err != nil {
 		t.Fatal(err)
 	}
 	commitAll(t, dir, "Restore the ack file")
 
-	acks, err := loadAcks(dir)
-	if err != nil {
-		t.Fatalf("loadAcks: %v", err)
-	}
-	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", acks["docs/API.md"])
+	floor, reanchored := resolveAckFloor(git.New(dir), "docs/API.md", onlyFloor(t, dir, "docs/API.md").Commit)
 	if !reanchored || floor != apiAck {
 		t.Errorf("floor = %s (reanchored=%v), want %s: the unreadable version must not end the walk", floor, reanchored, apiAck)
 	}
