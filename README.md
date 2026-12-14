@@ -1,73 +1,145 @@
 # docdiff
 
-A language-agnostic CLI tool that detects when documentation becomes stale relative to code changes.
+docdiff tells you which documentation a code change has made out of date.
 
-## Overview
+You link source code to the doc that describes it with a comment, `@doc docs/API.md`. docdiff reads those links and your git history, and reports a doc as **stale** when linked code has changed since the doc was last committed. It works on any language it can find comments in, and it keeps no state of its own: git history is the record.
 
-docdiff tracks the relationship between source code and documentation files using annotations. When code changes but its associated documentation hasn't been updated, docdiff flags it as stale.
+## Why
 
-**How it works:**
-1. Add `@doc docs/FILE.md` annotations to your source code comments
-2. Run `docdiff report` (or `docdiff check` for just your changes) to see which docs are stale
-3. Use `docdiff changes` to see what changed (with AI-friendly output)
-4. Commit the code and its doc together — a doc is "reviewed" as of its own last commit, so the shared commit marks it fresh. No metadata file, no separate sync step.
+Documentation goes stale without anyone deciding it should. A code change carries no pointer to the prose that describes it, so the author does not know which doc to reread and the reviewer cannot see that one was missed. The doc keeps describing what the code used to do.
 
-## Installation
+That costs more when coding agents do the work. An agent is told to read the docs before it starts, acts on what they say, and changes code faster than anyone rereads prose. It needs a question it can answer mechanically: have I dealt with the docs for this change? `docdiff check` answers it with an exit code.
 
-```bash
-go install github.com/StevenBock/docdiff/cmd/docdiff@latest
-```
+The design follows from that:
 
-Or build from source:
+- **The link is a comment in the code.** It sits beside what it describes, moves with the file, and shows up in review. Finding it takes a comment pattern per language, not a parser.
+- **Git is the only state.** A doc counts as reviewed as of its own last commit. Commit code and its doc together and the doc is fresh. There is no metadata file to update, forget, or merge.
+- **Reading a doc and finding it still true is recorded.** `docdiff ack` stores that review with a reason, so "checked, no edit needed" can be told apart from "never looked".
+- **A link can cover part of a file.** A registry or routing table touches many subsystems. A scoped link makes a change to one part flag only the doc that owns that part.
+- **The links are checked too.** `docdiff lint` finds links that have stopped meaning anything: a scope that swallows a whole file, a doc that never names the code linked to it, a path in a doc that no longer exists.
 
-```bash
-git clone https://github.com/StevenBock/docdiff.git
-cd docdiff
-go build -o docdiff ./cmd/docdiff
-```
+## How it works
 
-## Quick Start
-
-1. Add annotations to your source files:
+### Links
 
 ```go
 // @doc docs/API.md
 func HandleRequest(w http.ResponseWriter, r *http.Request) {
-    // ...
-}
 ```
 
-```python
-# @doc docs/ALGORITHMS.md
-def quicksort(arr):
-    # ...
+The path is relative to the project root. A link written like this covers the whole file, wherever in the file the comment sits. A file can link to several docs, and a doc can live anywhere in the repo (`README.md` works), not only under `docs/`.
+
+### Staleness
+
+A doc's review point is its own last commit. The doc is stale when a file linked to it has changed since that commit.
+
+- Change code and its doc **in the same commit**, and the doc is fresh.
+- Change code alone, and the doc is stale until you edit it or ack it.
+
+A diff that only adds, moves or retargets `@doc` lines does not make a doc stale. The link map changed; the code did not.
+
+### Scopes
+
+```go
+package src
+
+// @doc docs/API.md #routes
+var Routes = []string{"/a", "/b"}
+
+// @doc docs/AUTH.md #auth
+var AuthProviders = []string{"password"}
+
+// @doc -
+var internalOnly = 1
 ```
 
-```php
-/**
- * @doc docs/AUTHENTICATION.md
- */
-class AuthController {
-    // ...
-}
-```
+A `#name` after the path narrows the link: it owns the lines from the annotation down to the next annotation. `@doc -` ends a region without starting another, so the code below it belongs to no doc. Here, editing `AuthProviders` flags `docs/AUTH.md` and leaves `docs/API.md` alone.
 
-2. Check for stale documentation:
+Scopes apply wherever docdiff has a diff to match against regions: `check`, `report`, `explain`, `changes` and `graph`. Where there are no changed lines to match (`check --files`, a new or untracked file, a file that was added, deleted or renamed), the link counts for the whole file.
+
+### Acks
+
+Sometimes linked code changes and the doc is still right. `docdiff ack <doc>` records a **floor**: a commit up to which the doc has been reviewed. Changes that commit contains stop counting against the doc. Floors live in an ack file at the repo root, which you commit. See [`docdiff ack`](#docdiff-ack).
+
+## Install
+
+docdiff needs Go 1.25 or newer to build, and `git` on the `PATH` to run.
 
 ```bash
-docdiff report
+go install github.com/StevenBock/docdiff/cmd/docdiff@main
 ```
 
-No setup step is needed — docdiff derives each doc's "last reviewed" point from
-its own last commit in git history.
+Use `@main`, not `@latest`. `@latest` resolves to v1.0.0, which predates most of this README: the v2.0.0 tag is not a version Go will install, because the module path has no `/v2` suffix.
+
+From a clone:
+
+```bash
+git clone https://github.com/StevenBock/docdiff.git
+cd docdiff
+go build -o docdiff ./cmd/docdiff     # or ./install.sh, which builds into ~/.local/bin
+```
+
+Tagged releases attach binaries for Linux and macOS (amd64, arm64) and Windows (amd64). The newest, v2.0.0, predates `lint`, `stats`, `ack --required` and the `.docdiff-acks.jsonl` ack file, so build from `main` for everything described here.
+
+## Quick start
+
+1. Add a link in each source file to the doc that describes it, as in [Links](#links) above. The comment style is the language's own: `//`, `#`, `/** */`, `<!-- -->`.
+
+2. See where the repo stands. No setup step and no config file are needed.
+
+   ```bash
+   docdiff report
+   ```
+
+3. Change some code, then ask which docs the change affects. With the scoped file above, after editing `AuthProviders` and a handler in a second file:
+
+   ```
+   $ docdiff check
+   Required for working tree changes (2):
+     docs/API.md: needs update
+       via src/api.go:3 whole-file @doc
+     docs/AUTH.md: needs update
+       via src/registry.go:6 scoped @doc #auth
+         lines 7–7 hit #auth
+           > var AuthProviders = []string{"password", "oauth"}
+   ```
+
+   The exit code is non-zero while anything is listed under Required.
+
+4. Read what changed for a doc, then settle it one of two ways.
+
+   ```bash
+   docdiff changes docs/AUTH.md --working-tree
+
+   # The doc is now wrong: fix it and commit it with the code.
+   git add src/ docs/AUTH.md && git commit -m "Add OAuth provider"
+
+   # The doc is still right: commit the code, then record the review.
+   git commit -am "Add OAuth provider"
+   docdiff ack docs/AUTH.md --reason "provider list is not enumerated in the doc"
+   git add .docdiff-acks.jsonl && git commit -m "Ack AUTH.md"
+   ```
 
 ## Commands
 
+| Command | What it answers |
+|---------|-----------------|
+| [`check`](#docdiff-check) | Which docs do my current changes affect, and have I dealt with them? |
+| [`report`](#docdiff-report) | What is stale or unlinked across the whole repo? |
+| [`explain <doc>`](#docdiff-explain) | Why is this doc stale, or why is it not? |
+| [`changes <doc>`](#docdiff-changes) | What code changed since this doc was reviewed? |
+| [`ack <doc>...`](#docdiff-ack) | Record that a doc was reviewed and needed no edit. |
+| [`lint`](#docdiff-lint) | Are the links themselves still meaningful? |
+| [`suggest`](#docdiff-suggest) | Which doc should each unlinked file point to? |
+| [`stats`](#docdiff-stats) | Which docs are acked far more often than edited? |
+| [`graph`](#docdiff-graph) | What links to what, as a diagram? |
+| [`onboard`](#docdiff-onboard) | What should a coding agent know to use docdiff? |
+
+Every command takes `--dir <path>` to run against a project root other than the current directory.
+
 ### `docdiff check`
 
-Show only the docs affected by your current (uncommitted) changes, ignoring
-unrelated stale docs elsewhere. Exits non-zero while an affected doc still needs
-updating — the command for focused agent work.
+Shows only the docs your current changes affect and ignores stale docs elsewhere in the repo. This is the command to run before committing, and the one agents gate on.
 
 ```bash
 docdiff check [flags]
@@ -76,31 +148,27 @@ docdiff check [flags]
 | Flag | Description |
 |------|-------------|
 | `--staged` | Only consider staged (index) changes |
-| `--files` | Check an explicit list of files instead of git changes |
+| `--files <paths>` | Check an explicit list of files instead of git changes |
 | `--json` | Output as JSON |
-| `--no-backlinks` | Hide missing back-link hygiene suggestions |
+| `--no-backlinks` | Hide the back-link hygiene section |
 
-Changes that only touch `@doc` annotation lines (moving, adding, or retargeting
-links) are ownership-map churn, not code changes: they never gate the exit code.
-They're listed in a separate "Ownership map changed" info section (JSON:
-`ownership_changed`), and `report` skips them the same way when computing
-staleness.
+By default it looks at the whole working tree: staged, unstaged and untracked. Set `check.scope` in the config to make `staged` the default for a repo. The scope is never guessed from the state of the tree, and the output notes when the scope it used leaves changed files out or pulls staged ones in.
 
-Committing empties the working tree, so `check` alone would go quiet on the docs
-your last commit just put on review. Those are listed as **Outstanding from HEAD**
-(JSON: `outstanding_from_head`) with the command that clears them — the same set
-`ack --required` computes. It never gates the exit code, since it reports on a
-commit already made; remaining stale docs unrelated to HEAD stay a hidden count.
+The output is split by what you need to do about it. Only the first section affects the exit code.
+
+| Section | Meaning | JSON key |
+|---------|---------|----------|
+| **Required** | Linked code changed and the doc did not. For a scoped link it shows which lines hit the scope and a short excerpt, so you can decide between editing and acking from the output alone. | `affected` (`needs_update` is the count) |
+| **Already updated** | The doc is in the same changeset as its linked code. | `affected` |
+| **Ownership map changed** | The only change was to `@doc` lines. | `ownership_changed` |
+| **Outstanding from HEAD** | Docs your last commit put on review. Committing empties the working tree, so without this section the next run would go quiet on exactly these. It prints the command that clears them, and is the same set `ack --required` computes. | `outstanding_from_head` |
+| **Back-link hygiene** | The doc names a source file that does not link back to it. | `undocumented_refs` |
+
+Stale docs that have nothing to do with your changes or with HEAD are reduced to a count (`unrelated_stale`); `docdiff report` lists them.
 
 ### `docdiff report`
 
-Show documentation coverage and staleness report.
-
-Scoped annotations narrow staleness here too, not just in `check`: a doc is only
-stale when a commit since its baseline touched lines inside a region that doc
-owns. A central file carrying many scoped annotations therefore flags only the
-docs whose own regions changed. Files with no hunk data (added, deleted,
-renamed) and whole-file links keep the conservative whole-file behaviour.
+The repo-wide picture: stale docs, the files linked to each doc, **orphaned** files (source files with no `@doc`), **undocumented references** (a doc names a source file that does not link back), and coverage by directory.
 
 ```bash
 docdiff report [flags]
@@ -109,16 +177,46 @@ docdiff report [flags]
 | Flag | Description |
 |------|-------------|
 | `--stale` | Only show stale docs |
-| `--orphaned` | Only show orphaned files (no `@doc` annotation) |
-| `--undocumented` | Only show docs that reference files without back-links |
+| `--orphaned` | Only show orphaned files |
+| `--undocumented` | Only show undocumented references |
+| `--depth <n>` | Directory depth of the coverage breakdown (default 1; 0 turns it off) |
 | `--json` | Output as JSON |
-| `--sarif` | Output as SARIF (for CI integration) |
-| `--ci` | Enable CI mode (exit 1 on stale docs) |
-| `--no-backlinks` | Hide missing back-link suggestions |
+| `--sarif` | Output as SARIF |
+| `--ci` | CI mode: exit 1 according to the `ci.*` settings |
+| `--no-backlinks` | Hide undocumented references, and do not fail on them |
+
+Scopes narrow staleness here the same way they narrow `check`: a doc is stale only when a commit since its baseline touched lines in a region that doc owns. A central file carrying thirty scoped links flags only the docs whose regions changed.
+
+### `docdiff explain`
+
+The whole staleness reasoning for one doc in one place: the files linked to it, its last commit, its ack floors, the baseline that results, the newest linked commit, and whether uncommitted changes contribute.
+
+```
+$ docdiff explain docs/AUTH.md
+Doc: docs/AUTH.md
+
+Linked files (1):
+  src/registry.go
+
+Baseline (review anchor):
+  doc last commit: 4d5b558 (2 days ago)
+  ack floor:       none
+  effective:       4d5b558
+
+Since baseline:
+  committed changes: 1 file(s) over 1 commit(s)
+  newest linked commit: d138fa8 change handler and auth providers
+    src/registry.go
+  working-tree changes: none
+
+Verdict: STALE — linked code changed since the doc's baseline. Run 'docdiff changes docs/AUTH.md' for the diff.
+```
+
+When a doc has several floors it lists each one with its reason and what it covers, says when another floor already contains it, and marks a floor UNRESOLVED when its commit can no longer be found.
 
 ### `docdiff changes`
 
-Show code changes since a doc was last updated.
+The code changes to a doc's linked files since the doc's baseline.
 
 ```bash
 docdiff changes <doc> [flags]
@@ -126,38 +224,52 @@ docdiff changes <doc> [flags]
 
 | Flag | Description |
 |------|-------------|
-| `--commits` | Show commit list only |
-| `--summary` | Output summary format |
-| `--ai` | Output format optimized for AI documentation updates |
-| `--working-tree` | Diff against the working tree (include uncommitted changes) |
-| `--staged` | Diff against the index (staged changes only) |
-| `--hide-annotations` | Hide diff hunks whose only changes are `@doc` annotation lines |
+| `--commits` | Commit list only |
+| `--summary` | A Markdown digest: files covered, then each commit with its diff |
+| `--ai` | The digest plus the doc's current text and instructions, for piping to an assistant |
+| `--working-tree` | Include uncommitted changes |
+| `--staged` | Include staged changes only |
+| `--hide-annotations` | Drop diff hunks whose only changes are `@doc` lines |
 
-Like `report` and `explain`, this shows only the files whose changed hunks land
-in a region the doc owns — otherwise it prints another doc's hunk from a shared
-central file and invites an edit for code this doc doesn't describe.
+```bash
+docdiff changes docs/API.md --ai | claude
+```
 
-The narrowing is by **file, not by hunk**: once a file has one in-scope change,
-its whole diff is shown, including hunks the doc doesn't own. That is deliberate
-— a hunk-filtered diff would show fragments without their surrounding code, and
-this is the command you read to decide what to edit.
+Only files with a changed hunk inside a region the doc owns are shown. Otherwise the command would print another doc's hunk from a shared file and invite an edit for code this doc does not describe.
+
+That narrowing is by **file, not by hunk**. Once a file has one change in scope, its whole diff is shown, including hunks the doc does not own. A diff filtered to single hunks would show fragments without the code around them, and this is the command you read to decide what to edit.
 
 ### `docdiff ack`
 
-Mark a doc reviewed when its linked code changed but the doc needed **no** edit.
-Normally you mark a doc reviewed by editing it in the same commit as its code;
-when there's nothing to edit, `ack` records a floor commit (default HEAD) in the
-ack file instead. A linked change counts as reviewed when the doc's own last
-commit or one of its floors contains it, so the doc stops reporting stale until
-its code changes again. The floor is an existing commit, so there's no
-chicken-and-egg — commit the code, run `ack`, and commit the ack file.
+Marks a doc reviewed when its linked code changed and the doc needed no edit. It records a floor commit (default HEAD) in the ack file. A linked change counts as reviewed when the doc's own last commit or any of its floors contains it, so the doc stops reporting stale until its code changes again.
 
-**The ack file, and why there are two.** A new repo gets `.docdiff-acks.jsonl`:
-one record per line, and a doc may have several floors.
+```bash
+docdiff ack <doc>... [--to <ref>] [--amend] [--reason "..."]
+docdiff ack --required [--amend] [--reason "..."]
+```
+
+| Flag | Description |
+|------|-------------|
+| `--to <ref>` | Floor commit to ack at (HEAD, a branch, or a sha); default HEAD |
+| `--reason` | Why the doc needed no edit. Stored beside the floor and shown by `explain`. |
+| `--required` | Ack the docs `check` would have listed as Required for HEAD's own diff and that are still stale: "I reviewed everything my last commit affected" in one command. Takes no doc arguments. |
+| `--amend` | Fold the ack file into the current HEAD commit |
+
+Give a reason. An ack asserts "I read this and it is still true", and without a reason a bulk ack cannot later be told from a rubber stamp.
+
+The floor is an existing commit, so the order is: commit the code, run `ack`, commit the ack file.
+
+**`--amend`, and when not to use it.** `--amend` puts the ack in the same commit as the code it reviews. Use it when you are about to land a change and its ack belongs with it. Do not use it to ack code that already landed. The only commit to fold into is then an unrelated one, and rewriting that commit's sha invalidates every floor recorded against it. For a backlog, run `ack` and commit the ack file on its own.
+
+A floor whose commit was rewritten by an amend or a squash is re-anchored to the commit that introduced its record. After a squash landing that is the squash commit, which also contains anything the branch changed *after* the ack. A branch that changes linked code again after acking must ack again before it lands.
+
+#### The ack file
+
+A new repo gets `.docdiff-acks.jsonl`: one record per line, any number of floors per doc.
 
 ```jsonl
 {"doc":"docs/API.md","commit":"3f2a91c","reason":"handler rename only"}
-{"doc":"docs/API.md","commit":"b07d4e2","reason":"extra.go: logging only"}
+{"doc":"docs/API.md","commit":"b07d4e2","reason":"logging only"}
 {"doc":"docs/GUIDE.md","commit":"3f2a91c"}
 ```
 
@@ -167,122 +279,61 @@ Add this line to `.gitattributes` so git merges the file by itself:
 .docdiff-acks.jsonl merge=union
 ```
 
-Then two branches that each ack docs (even the same doc) merge with no conflict
-and no lost review: both records are kept, and after the merge a doc is fresh
-exactly when every linked change on both sides is contained in some floor or in
-the doc's own commit. When the floors sit on different lines of history,
-docdiff diffs HEAD against their merge (a commit it builds with
-`git merge-tree` and never references, so `git gc` removes it). Duplicate lines
-and floors another floor contains are harmless; the next `ack` of that doc
-drops the floors its new floor contains. Never resolve this file by keeping one
-side — that drops the other side's reviews.
+Two branches that each ack docs, even the same doc, then merge with no conflict and no lost review. Both records are kept, and after the merge a doc is fresh exactly when every linked change on both sides is contained in some floor or in the doc's own commit. Duplicate lines and floors that another floor contains are harmless; the next `ack` of that doc drops the ones its new floor contains.
 
-Older repos have `.docdiff-acks.json`: one JSON object, one floor per doc. Two
-branches that ack the same doc conflict in it. docdiff still reads it and keeps
-writing it, so older docdiff binaries in other checkouts keep working; nothing
-converts it on its own. Convert it with `docdiff acks migrate`, which writes
-`.docdiff-acks.jsonl`, deletes `.docdiff-acks.json`, and prints the
-`.gitattributes` line. Every docdiff that reads the repo must then be new enough
-to read `.docdiff-acks.jsonl` (an older one sees no acknowledgements and reports
-those docs stale). If both files exist, every command that reads acks stops
-with an error until `docdiff acks migrate` folds the old file into the new one.
+Never resolve a conflict in an ack file by keeping one side. That drops the other side's reviews.
 
-**When to use `--amend`, and when not to.** Use it when the ack accompanies the
-code it reviews — you are about to land a change and want its ack in the same
-commit, per the commit-together rule. Do **not** reach for it when acking code
-that already landed: there is nothing to fold the ack into but an unrelated
-commit, and rewriting that commit's sha invalidates every floor recorded against
-it. For an already-landed backlog, run `ack` and commit the ack file on its own.
+#### The legacy ack file
 
-A floor whose commit an amend or a squash landing rewrote is re-anchored to the
-commit that introduced that record. After a squash landing that is the squash
-commit, which also contains any branch change made *after* the ack — so a branch
-that changes linked code again after acking must ack again before it lands.
-
-Use `--reason` to record *why* the doc needed no edit. An ack asserts "I read
-this and it is still true"; without a reason a bulk ack is indistinguishable
-from a rubber stamp later. `.docdiff-acks.json` accepts both the original
-`{doc: sha}` form and `{doc: {commit, reason}}`, and only writes the object form
-when a reason is given — existing files are never rewritten.
+Older repos have `.docdiff-acks.json`: one JSON object with one floor per doc, in which two branches acking the same doc conflict. docdiff still reads it and keeps writing it, so that older docdiff binaries in other checkouts keep working. Nothing converts it automatically.
 
 ```bash
-docdiff acks migrate     # .docdiff-acks.json -> .docdiff-acks.jsonl (explicit, one time)
+docdiff acks migrate
 ```
 
-```bash
-docdiff ack <doc>... [--to <ref>] [--amend] [--reason "..."]
-docdiff ack --required [--amend] [--reason "..."]
-```
+This writes `.docdiff-acks.jsonl`, deletes `.docdiff-acks.json`, and prints the `.gitattributes` line. Every docdiff that reads the repo must then be new enough to read the new file; an older one sees no acks and reports those docs stale. If both files exist, every command that reads acks stops with an error until `acks migrate` folds the old file into the new one.
 
-| Flag | Description |
-|------|-------------|
-| `--to <ref>` | Floor commit to ack at (HEAD, branch, or sha); default HEAD |
-| `--amend` | Fold the ack file into the current HEAD commit |
-| `--required` | Ack exactly the docs `check` would have flagged as Required for HEAD's own diff (and that are still stale) — "I reviewed everything my last commit affected" in one command |
-| `--reason` | Why the doc needed no edit; recorded next to the floor commit and shown by `docdiff explain` |
-
-### `docdiff suggest`
-
-Group orphaned files (no `@doc`) by their likely owning doc and emit ready-to-paste annotation lines in batches. The owner is inferred by directory: the nearest ancestor directory with annotated files votes for its most common doc.
-
-```bash
-docdiff suggest [--json]
-```
-
-### `docdiff graph`
-
-Output a graph showing relationships between documentation and source files.
-
-```bash
-docdiff graph [flags]
-```
-
-| Flag | Description |
-|------|-------------|
-| `--mermaid` | Output in Mermaid format instead of DOT (GraphViz) |
-
-Stale documentation relationships are highlighted in red.
+The legacy file accepts both `{doc: sha}` and `{doc: {commit, reason}}`, and writes the second form only when a reason is given, so existing files are not rewritten.
 
 ### `docdiff lint`
 
-Check the health of the annotation map itself, independent of staleness.
-Problems exit non-zero: `scope-to-eof-unbounded` (a scoped annotation running to
-end of file with a real region above it — see below), a file linking the same
-doc both whole-file and scoped (whole-file wins, the scopes are dead), and
-fan-out (one file whole-file-linking ≥ N docs; `lint.fan_out_threshold`,
-default 3), and scope drift — a doc using section markers (HTML comments of
-the form `@scope <name>`) whose markers no longer match the code annotation
-scopes targeting it (both directions; docs without markers are never
-checked).
+Checks the health of the link map, independently of staleness. **Problems** exit non-zero. **Advisories** never do.
 
-Scope-to-EOF is split by whether a boundary actually exists above the annotation.
-**`scope-to-eof-unbounded`** gates: something above owns real code, so how far
-the scope reaches is a live question. **`scope-covers-file`** is advisory: nothing
-above it owns any code, so the scope narrows nothing. That is usually deliberate
-— but a scope written at the top and never bounded looks *identical* from the
-file's shape, and only reading what the scope names against what the code does
-tells them apart. So it stays visible instead of being silenced. (A file whose
-**only** annotation is scoped is not reported at all; it owns the whole file
-either way.)
+```bash
+docdiff lint [--json] [--summary]
+```
 
-Both have the same two remedies, and both clear the finding: put `@doc -` on the
-**last line** to mark the region as deliberately ending at EOF, or earlier if the
-scope shouldn't own everything below. Terminating is worth preferring even when
-the scope legitimately does own the tail — code appended later then lands
-*outside* the region and surfaces as orphaned, rather than being silently
-absorbed into whatever scope happened to reach the end of the file. That is a
-correctness property, not tidiness.
+| Rule | Level | What it found |
+|------|-------|---------------|
+| `scope-to-eof-unbounded` | problem | A scoped link runs to the end of the file, and a region above it owns real code. How far the scope should reach is an open question. |
+| `mixed-ownership` | problem | A file links the same doc both whole-file and scoped. Whole-file wins, so the scopes do nothing. |
+| `fan-out` | problem | One file whole-file-links `lint.fan_out_threshold` or more docs (default 3), so every change to it flags all of them. |
+| `scope-drift` | problem | A doc that uses section markers (HTML comments of the form `@scope <name>`) has a marker with no matching code scope, or a code scope with no marker. Docs without markers are not checked. |
+| `unlinked` | problem | A doc names neither a linked file, its directory, nor its filename. Nothing routes a reader from the doc to the code. |
+| `scope-covers-file` | advisory | A scoped link covers its whole file because nothing above it owns code. The scope narrows nothing. |
+| `dir-only` | advisory | The doc names the linked file's directory, or a sibling file, but not the file. |
+| `basename-only` | advisory | The doc names the linked file's filename but not its path. |
+| `doc-heavy` | advisory, off by default | A doc is larger than `lint.doc_source_ratio_pct` percent of the source linked to it. |
+| `dead-ref` | advisory, can be made a problem | A doc names a path that does not exist in the working tree. |
+| `dead-ref-record` | advisory | The same, in a doc declared to be a dated record. |
 
-Back-link coverage is tiered by how well a doc actually routes a reader to the
-files that link to it. Only **unlinked** gates — the doc names neither the file,
-its directory, nor its bare filename, so nothing gets a reader from the doc to
-the code. **dir-only** (names the directory, or a sibling file in it) and
-**basename-only** (names the filename but not its path) are weaker coverage, not
-broken links, and stay advisory: gating on those is what gets the whole check
-suppressed.
+`--summary` prints advisories as one count per rule (`Advisory (976): 220 basename-only, 27 dead-ref, 750 dir-only, …`) and still lists every problem in full. Use it wherever lint runs on every change; otherwise a repo with hundreds of advisory findings prints all of them on every passing run.
 
-Docs whose paths are relative to a subdirectory rather than the repo root can
-say so:
+`--json` gives every finding its `rule`, and carries a `revision` field: the commit the binary was built from, read from Go's build stamps (suffixed `+dirty` for a build over uncommitted changes, empty with `-buildvcs=false`).
+
+#### Scopes that run to the end of the file
+
+Both scope-to-EOF rules have the same two fixes. Put `@doc -` on the **last line** to say the region deliberately ends at EOF, or put it earlier if the scope should not own everything below.
+
+Terminating is worth doing even when the scope does own the tail. Code appended later then lands outside the region and shows up as orphaned, where otherwise it is silently absorbed by whichever scope reached the end of the file.
+
+The two rules differ in whether a boundary exists above the annotation. With real code owned above it, the reach of the scope is a live question and the rule gates. With nothing owned above it, the scope is usually a deliberate whole-file link, but a scope written at the top and never bounded looks identical from the file's shape, so the finding stays visible as an advisory. A file whose only annotation is scoped is not reported: it owns the whole file either way.
+
+#### Back-link coverage
+
+`unlinked`, `dir-only` and `basename-only` grade how well a doc routes a reader to the files that link to it. Only `unlinked` gates. The other two are weaker coverage, not broken links, and gating on them is what gets a whole check switched off.
+
+A doc whose paths are relative to a subdirectory can say so:
 
 ```yaml
 docs:
@@ -290,60 +341,19 @@ docs:
     path_prefix: src-tauri/src/
 ```
 
-Resolution order is: the literal path first, then the declared prefix, then
-**each parent of the prefix** in turn.
+A path in that doc is tried as written, then under the prefix, then under each parent of the prefix. The walk up the parents is why this is one string and not a list. A doc that says "paths are relative to `src-tauri/src/` unless they begin with `crates/`" is covered by the one declaration, because the `crates/` paths resolve under `src-tauri/`.
 
-That last step is deliberate, and it is why `path_prefix` is a single string
-rather than a list. Real docs that declare a root usually carve out an exception
-for a sibling subtree. The doc above opens with "Rust paths are relative to
-`src-tauri/src/` unless they begin with `crates/`" — two roots in one sentence.
-Walking up covers both from one declaration: `commands/mod.rs` resolves under
-`src-tauri/src/`, and `crates/hangar-core/src/lib.rs` falls through to
-`src-tauri/`. A list would make every such doc restate a prefix it already
-implied, and would need maintaining whenever the exception moved.
+#### Doc weight
 
-If you find a doc whose conventions genuinely aren't nested — two unrelated
-roots, neither an ancestor of the other — that's the case a list would solve,
-and the case to reopen this on.
+Staleness rewards adding text to a doc and nothing rewards removing it, so a doc that agents read before every task only ever costs more to read. `doc-heavy` is the one pressure in the other direction.
 
-```bash
-docdiff lint [--json] [--summary]
-```
+It is a ratio because size alone says nothing: a 150 KB doc over 4 MB of code is thinner than a 50 KB doc over 250 KB. A scoped link counts only the lines it owns. Docs under `lint.doc_source_ratio_min_kb` (default 32) are exempt, and so is a doc with no measurable source. Source in a language docdiff does not scan is not counted, so a doc over mostly unscanned code reads heavier than it is.
 
-`--summary` prints advisory findings as one count per rule
-(`Advisory (976): 220 basename-only, 27 dead-ref, 750 dir-only, …`) and still lists every
-problem in full. Use it wherever lint runs on every change: otherwise a repo
-with hundreds of advisory back-link findings prints all of them on every
-passing run.
+#### Dead references
 
-With `lint.doc_source_ratio_pct` set, lint also reports **`doc-heavy`**
-(advisory) for each doc larger than that percentage of the source linked to it.
-Staleness rewards adding text to a doc and nothing rewards removing it, so a doc
-that agents are told to read before every task only ever costs more to read.
+`dead-ref` is almost always a file renamed or deleted after the doc was written. It checks the disk, not the scan, so it covers files your config excludes. That matters: once test files are excluded, renaming one puts no doc on review, and this rule is the only thing that notices the doc now points at nothing.
 
-It is a ratio, not a size limit, because size alone says nothing: a 150 KB doc
-over 4 MB of code is thinner than a 50 KB doc over 250 KB. A scoped link counts
-only the lines it owns. Docs under `lint.doc_source_ratio_min_kb` (default 32)
-are exempt, and so is a doc with no measurable source. Source in a language
-docdiff does not scan is not counted, so a doc over mostly-unscanned code reads
-heavier than it is. The check is off by default.
-
-**`dead-ref`** (advisory) reports a path a doc names that does not exist in the
-working tree — almost always a file that was renamed or deleted after the doc
-was written. It checks the disk, not the scan, so it also covers files your
-config excludes. That matters: once test files (say) are excluded, renaming one
-puts no doc on review, and this rule is the only thing that notices the doc now
-points at nothing.
-
-A reference counts as alive when it exists from the repo root, under the doc's
-`path_prefix` (or a parent of it), relative to the doc's own
-directory, or as the tail of a real file — `mcp/x.rs` in prose about one
-subsystem is shorthand for `src/mcp/x.rs`, not a dead link. To keep false
-positives near zero, the rule skips fenced code blocks (command examples are not
-claims), bare filenames (no location to check), globs, `<placeholders>`,
-`$VARIABLE` and `~` paths, URLs, `../` paths, and anything git ignores
-(generated or build output). A path that ends a sentence (`see a/b.go.`) is not
-read as a path by docdiff's parser, so it is not checked either.
+A reference is alive when it exists from the repo root, under the doc's `path_prefix` or a parent of it, relative to the doc's own directory, or as the tail of a real file's path (prose about one subsystem often drops the leading directories). To keep false positives near zero the rule skips fenced code blocks, bare filenames, globs, `<placeholders>`, `$VARIABLE` and `~` paths, URLs, `../` paths, and anything git ignores. A path followed directly by a full stop is not read as a path at all, so it is not checked either.
 
 Once a repo's living docs are clean, make the rule gate:
 
@@ -356,226 +366,230 @@ lint:
       - docs/baselines/**
 ```
 
-Without `gate` the rule stays advisory, so nothing changes for a repo that does
-not opt in. A doc matching a `dated_records` glob (an audit, a baseline, an
-incident write-up) is meant to name files as they were then, so its dead
-references are reported under the separate advisory rule `dead-ref-record`
-instead of `dead-ref`. They still show in the `--summary` counts, so a record
-that also carries a fixable typo stays findable, but they never fail the run.
-Exempt only records: a living doc listed there to make the gate pass hides the
-very rot the rule exists to catch.
+A doc matching a `dated_records` glob (an audit, a baseline, an incident write-up) is meant to name files as they were, so its dead references are reported as `dead-ref-record` and never fail the run. They still appear in the `--summary` counts. List only records there: a living doc added to make the gate pass hides the rot the rule exists to catch.
 
-`--json` carries a `revision` field: the commit this binary was built from, read
-from Go's VCS build stamps (suffixed `+dirty` when built over uncommitted
-changes, empty when built with `-buildvcs=false`). It is not a hand-maintained
-version constant — one nobody remembers to bump reads as authoritative while
-being wrong. Every finding also carries its `rule`, so a change in the
-`problems` count is attributable per rule without needing a version at all.
+### `docdiff suggest`
+
+Groups orphaned files by the doc they most likely belong to and prints annotation lines ready to paste. The owner is inferred by directory: the nearest ancestor directory containing annotated files votes for its most common doc. Files with no annotated neighbours are listed separately.
+
+```bash
+docdiff suggest [--json]
+```
 
 ### `docdiff stats`
 
-Per-doc ack-vs-edit ratios over the whole history: how often a doc's linked
-code was acked (reviewed, no edit) versus how often the doc itself was edited.
-A doc that is mostly acked tracks code it doesn't describe — a candidate for a
-`gate: structural` policy or deletion. Read-only.
+For each doc, how often its linked code was acked against how often the doc itself was edited, over the whole history. A doc that is mostly acked tracks code it does not describe, which makes it a candidate for `gate: structural` or for deletion. Read-only.
 
 ```bash
 docdiff stats [--json]
 ```
 
+### `docdiff graph`
+
+The doc-to-file relationships as a graph, in DOT (GraphViz) by default or Mermaid with `--mermaid`. Stale relationships are drawn in red.
+
+```bash
+docdiff graph [--mermaid]
+```
+
 ### `docdiff onboard`
 
-Print comprehensive docdiff usage instructions for AI agents.
+Prints usage instructions written for a coding agent, a snippet to paste into an agent instruction file (`CLAUDE.md`, `AGENTS.md`, `.github/copilot-instructions.md`, `.cursorrules`, `.windsurfrules`), and the bundled docdiff skill. It tells the agent to ask before installing the skill and writes no files itself. It needs no config file and no git repository.
 
 ```bash
 docdiff onboard
 ```
 
-Outputs usage instructions and a ready-to-paste snippet for agent instruction files (CLAUDE.md, .github/copilot-instructions.md, .cursorrules, .windsurfrules, AGENTS.md). It also includes the bundled docdiff coding-agent skill content and tells agents to ask before installing it; `onboard` itself never writes skill files. Works without any project setup — no config file or git repository needed.
+## Using docdiff with coding agents
+
+The loop an agent follows for each change:
+
+1. `docdiff check --no-backlinks` lists the docs the change affects. Non-zero exit means work remains.
+2. `docdiff changes <doc> --working-tree --hide-annotations` shows the diff for one of them; `docdiff explain <doc>` shows why it is flagged.
+3. If the change affects what the doc claims, update the doc and commit code and doc together.
+4. If the doc needs no edit, commit, then run one `docdiff ack <doc>... --amend --reason "..."` for all such docs. Never ack a doc that has not been read.
+
+When the working tree carries other people's changes (parallel agents, a shared checkout), stage your own paths and gate on `docdiff check --staged`.
 
 ## Configuration
 
-Create `.docdiff.yaml` in your project root:
+docdiff runs without a config file. To change the defaults, create `.docdiff.yaml` (or `.docdiff.yml`, or `.docdiff.json`) in the project root. The values shown are the defaults unless a comment says otherwise.
 
 ```yaml
+# The tag to look for in comments.
 annotation_tag: "@doc"
+
+# Markdown under this directory is read for the source paths it names. So is
+# every linked doc, wherever it lives.
 docs_directory: docs
 
-include:
-  - "src/**"
-  - "app/**"
-  - "lib/**"
+# Files to scan. Empty means every file docdiff can identify.
+include: []
 
-# Skip files git ignores (via `git check-ignore`). Default: true.
-respect_gitignore: true
-
+# Files to skip. Setting this REPLACES the default list below, so repeat the
+# entries you still want. A pattern with no "/" matches the basename at any
+# depth, as in .gitignore.
 exclude:
   - "vendor/**"
   - "node_modules/**"
-  - "**/*_test.go"
-  - "**/*.test.js"
+  - ".git/**"
+  - "dist/**"
+  - "build/**"
+  - "target/**"
+  - "**/target/**"
+  - "__pycache__/**"
+  - ".venv/**"
+  - "venv/**"
 
-languages:
-  php:
-    enabled: true
-  go:
-    enabled: true
-  java:
-    enabled: true
-  python:
-    enabled: true
-  javascript:
-    enabled: true
-  ruby:
-    enabled: true
+# Skip files git ignores.
+respect_gitignore: true
 
+# What makes `report` exit 1 in CI mode.
 ci:
   fail_on_stale: true
   fail_on_orphaned: false
+  fail_on_undocumented_refs: false
 
-lint:
-  fan_out_threshold: 3
-  # Report a doc larger than this percentage of its linked source as
-  # `doc-heavy` (advisory). Off unless set. Docs under the minimum are exempt.
-  # doc_source_ratio_pct: 12
-  # doc_source_ratio_min_kb: 32
-
-# Pin check's default scope for this repo ("staged" or "working-tree").
-# check also prints an info note when the other scope has changes it
-# isn't looking at; it never switches scope on its own.
+# Which changes `check` looks at by default: "working-tree" or "staged".
+# The --staged and --files flags still win.
 check:
   scope: working-tree
 
-# Per-doc policies. `gate: structural` inverts what flags the doc: annotation
-# map changes and linked-file add/delete/rename gate; body edits do NOT. For
-# docs that inventory files (module maps, ownership indexes) rather than
-# describe behavior. Pure annotation moves within a file never gate.
+lint:
+  fan_out_threshold: 3
+  # doc_source_ratio_pct: 12       # unset = doc-heavy is off
+  doc_source_ratio_min_kb: 32
+  dead_refs:
+    gate: false
+    dated_records: []
+
+# Per-doc settings (none by default).
 docs:
   docs/MODULES.md:
     gate: structural
+  docs/tauri/RUST-TAURI-PROCESS-LIFECYCLE.md:
+    path_prefix: src-tauri/src/
 ```
 
-Also supports `.docdiff.json`.
+**`gate: structural`** is for docs that inventory files (a module map, an ownership index) and do not describe behaviour. It inverts what flags the doc: a change to which annotations point at it, or a linked file being added, deleted or renamed, makes it stale and gates `check`. Edits to the body of a linked file do not. Moving an annotation within a file never gates. `check --files` treats these docs normally.
 
-For excludes that aren't in `.gitignore` (committed vendored license text, local notes), add a `.docdiffignore` file — one glob per line, `#` for comments. A pattern with no `/` matches the basename at any depth (gitignore-like).
+**`.docdiffignore`** adds excludes on top of `exclude:`, one glob per line with `#` comments. Use it for committed files that git will not ignore, such as vendored license text or a source file that quotes example annotations.
 
-## Supported Languages
+## Supported languages
 
-| Language | Extensions | Comment Styles |
+| Language | Extensions | Comment styles |
 |----------|------------|----------------|
 | Go | `.go` | `//`, `/* */` |
-| Rust | `.rs` | `//`, `/* */`, `///`, `//!`, `/** */` |
+| Rust | `.rs` | `//` (so `///` and `//!`), `/* */` (so `/** */`) |
 | Java | `.java` | `//`, `/* */`, `/** */` |
-| JavaScript | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | `//`, `/* */` |
-| PHP | `.php` | `//`, `#`, `/* */`, `/** */` |
-| PowerShell | `.ps1`, `.psm1`, `.psd1` | `#`, `<# #>` |
-| Python | `.py` | `#`, `"""`, `'''` |
-| Ruby | `.rb`, `.rake` | `#`, `=begin/=end` |
-| Shell | `.sh`, `.bash`, `.zsh`, `.ksh` | `#` |
+| JavaScript, TypeScript | `.js`, `.jsx`, `.ts`, `.tsx`, `.mjs`, `.cjs` | `//`, `/* */` |
+| PHP | `.php` | `//`, `#`, `/** */` |
+| PowerShell | `.ps1`, `.psm1` | `#`, `<# #>` |
+| Python | `.py`, `.pyw` | `#`, `"""`, `'''` |
+| Ruby | `.rb`, `.rake` | `#`, `=begin`/`=end` |
+| Shell | `.sh`, `.bash` | `#` |
 | Vue | `.vue` | `//`, `/* */`, `<!-- -->` |
 
-### Intelligent File Type Detection
+A file's language is decided by the first of these that matches:
 
-docdiff uses a priority cascade to detect file types:
+1. **Shebang**: `#!/usr/bin/env python3`, `#!/bin/bash`, `#!/usr/bin/env node`
+2. **Editor modeline**: `# vim: ft=ruby`, `# -*- mode: python -*-`
+3. **File extension**, from the table above
+4. **Content**: `<?php`, `package main`, `import x from '...'`, and similar
 
-1. **Shebang** - `#!/usr/bin/env python`, `#!/usr/bin/node`
-2. **Editor modelines** - `# vim: ft=ruby`, `# -*- mode: python -*-`
-3. **File extension** - Standard extension mapping
-4. **Content heuristics** - `<?php`, `package main`, etc.
+So an extensionless script with a shebang is scanned, and a file with an extension not in the table is scanned only when one of the other three steps identifies it.
 
-This means extensionless scripts are handled correctly.
-
-## AI-Friendly Output
-
-The `--ai` flag produces structured output perfect for feeding to AI assistants:
-
-```bash
-docdiff changes docs/API.md --ai | claude
-```
-
-Output includes:
-- Current documentation content
-- List of tracked source files
-- All commits since the doc's last commit
-- Full diffs grouped by commit
-- Instructions for the AI
-
-## CI Integration
-
-### GitHub Actions
+## CI
 
 ```yaml
 - name: Check documentation freshness
   run: docdiff report --ci
+
+- name: Check annotation hygiene
+  run: docdiff lint --summary
 ```
 
-### Exit Codes
+### Exit codes
 
-- `0` - Success, no issues
-- `1` - Stale docs found (CI mode) or error
+| Command | Exits 1 when |
+|---------|--------------|
+| `check` | Any doc is listed under Required |
+| `report` | It runs in CI mode and finds stale docs (`ci.fail_on_stale`, on by default), orphaned files (`ci.fail_on_orphaned`) or undocumented references (`ci.fail_on_undocumented_refs`) |
+| `lint` | Any problem is found |
+| any | The command fails, including when both ack files are present |
 
-### SARIF Output
+`report` is in CI mode with `--ci`, and also whenever one of `CI`, `GITHUB_ACTIONS`, `GITLAB_CI`, `JENKINS_URL`, `CIRCLECI`, `TRAVIS` or `BUILDKITE` is set in the environment. Outside CI mode it prints stale docs and exits 0.
 
-For GitHub Code Scanning:
+### SARIF
+
+For GitHub code scanning:
 
 ```yaml
 - name: Check docs
   run: docdiff report --sarif > docdiff.sarif
 
 - name: Upload SARIF
-  uses: github/codeql-action/upload-sarif@v2
+  uses: github/codeql-action/upload-sarif@v3
   with:
     sarif_file: docdiff.sarif
 ```
 
-## Adding New Languages
-
-Implement the `Strategy` interface:
-
-```go
-type Strategy interface {
-    Name() string
-    Extensions() []string
-    CommentPatterns() []*regexp.Regexp
-    ExtractAnnotations(content []byte, tag string) []string
-}
-```
-
-Then register in `internal/language/registry.go`:
-
-```go
-func DefaultRegistry() *Registry {
-    r := NewRegistry()
-    r.Register(NewGoStrategy())
-    r.Register(NewYourLanguageStrategy()) // Add here
-    return r
-}
-```
-
-## Example Workflow
+## Development
 
 ```bash
-# After making code changes, check what's stale
-docdiff report          # whole repo
-docdiff check           # just the docs your current changes touch
-
-# See what changed for a specific doc
-docdiff changes docs/API.md
-
-# Or get AI-friendly output
-docdiff changes docs/API.md --ai | pbcopy
-# Paste into your AI assistant
-
-# Update the doc, then commit it TOGETHER with your code — the shared commit
-# marks the doc reviewed. No sync step, no second commit.
-git add src/ docs/API.md && git commit -m "Update handler and its docs"
-
-# If the doc needed NO change, ack it instead of editing it
-docdiff ack docs/API.md && git add .docdiff-acks.jsonl && git commit -m "Ack API.md"
-
-# Verify everything is current
-docdiff report
+go build -o docdiff ./cmd/docdiff
+go test ./...
+go test ./internal/language -run TestPHPStrategy
 ```
+
+This repo uses docdiff on itself. The command sources link to this README; the internals link to `CLAUDE.md`, which records the staleness model and the reasoning behind it in more detail than belongs here.
+
+| Path | What lives there |
+|------|------------------|
+| `internal/commands/check.go` | `check` |
+| `internal/commands/report.go` | `report` |
+| `internal/commands/explain.go` | `explain` |
+| `internal/commands/changes.go` | `changes` |
+| `internal/commands/ack.go` | `ack` |
+| `internal/commands/lint.go` | `lint` |
+| `internal/commands/suggest.go` | `suggest` |
+| `internal/commands/stats.go` | `stats` |
+| `internal/commands/graph.go` | `graph` |
+| `internal/config/config.go` | The config file's keys and defaults |
+| `internal/language/` | One comment-pattern strategy per language |
+| `internal/filetype/` | Language detection |
+| `internal/scanner/` | Walks the tree and extracts annotations |
+| `internal/git/` | The git commands staleness is built on |
+| `internal/docparse/` | Reads the source paths a doc names |
+| `internal/report/` | Human, JSON and SARIF output |
+
+### Adding a language
+
+A language is a set of comment patterns. Embed `BaseStrategy`, which supplies everything else, including scope extraction:
+
+```go
+type LuaStrategy struct {
+	BaseStrategy
+}
+
+func NewLuaStrategy() *LuaStrategy {
+	return &LuaStrategy{
+		BaseStrategy: BaseStrategy{
+			name:       "lua",
+			extensions: []string{".lua"},
+			patterns: []*regexp.Regexp{
+				regexp.MustCompile(`--[^\n]*`),
+			},
+		},
+	}
+}
+
+func (s *LuaStrategy) ExtractAnnotations(content []byte, tag string) []string {
+	return s.ExtractFromPatterns(content, tag, s.patterns)
+}
+```
+
+Then register it in `DefaultRegistry()` in `internal/language/registry.go`. To detect it from a shebang, modeline or content, add entries to the maps in the `internal/filetype/` detector.
 
 ## License
 
